@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from .backbone import AE, BS, LR, TEM, CRCLoss, setup_seed
 from .config import Config
 from .data import Dataset, build_shift, split_indices, split_labelled_stream
+from . import xai as xai_mod
 from .buffer import StratifiedReservoir
 from .drift import AnchorReservoir, DriftMonitor
 from . import calibration as cal
@@ -63,6 +64,8 @@ class OnlineState:
     v_x0_en: np.ndarray | None = None       # all X0 embeddings (whole-batch drift channel)
     drift_all: DriftMonitor | None = None   # DEVIATION --drift_scope both
     buffer: StratifiedReservoir | None = None  # C6 (SPEC §4.6)
+    seed: int = 0
+    t: int = 0
 
 
 def _train(model, optimizer, criterion, loader, n_epochs, device, log=None):
@@ -216,6 +219,31 @@ def _label_metrics(y_true, pred) -> dict:
             "acc": float((pred == y_true).mean()), "frac_attack": float(pred.mean())}
 
 
+def _xai_step(cfg: Config, st: OnlineState, out_all: dict, head_log: dict, x_all, tier_b, nb, nq, yb):
+    """Explain Review items + a random 5 % of the batch (SPEC §4.7 cost control). Returns (log, agree)."""
+    rng = np.random.default_rng(st.seed + xai_mod.XAI_RNG_OFFSET + 1000 * (st.t + 1))
+    rev = np.flatnonzero(tier_b == REVIEW)
+    rnd = rng.choice(nb, size=max(1, int(round(xai_mod.EXPLAIN_RANDOM_FRAC * nb))), replace=False)
+    idx = np.union1d(rev, rnd)
+    model = st.model
+    z_pool = apply_posterior(st.protos, head_log["fits"], model, st.x_pool)["z"]
+    baseline = _x0_normal(st).mean(dim=0)
+    res = xai_mod.explain(model, st.protos, head_log["fits"], x_all[torch.as_tensor(idx)], baseline,
+                          st.x_pool, z_pool, st.seed + st.t)
+    agree = np.full(nb + nq, np.nan)
+    agree[idx] = res["A"]
+    A = res["A"]
+    wrong = out_all["pred"].numpy()[idx] != yb.numpy()[idx]          # stream ground truth: logging only
+    fin = np.isfinite(A)
+    log = {"xai_n": int(len(idx)), "xai_n_review": int(len(rev)), "xai_r2": res["r2"],
+           "xai_ig_complete": float(res["ig_ok"].mean()) if len(idx) else None,
+           "xai_A_mean": float(np.nanmean(A)) if fin.any() else None,
+           "xai_A_wrong": float(A[fin & wrong].mean()) if (fin & wrong).any() else None,
+           "xai_A_right": float(A[fin & ~wrong].mean()) if (fin & ~wrong).any() else None,
+           "xai_sec": res["sec"]}
+    return log, agree
+
+
 def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
     """C4 (SPEC §4.4): score batch + quarantine queue, route, update pool and queues.
 
@@ -249,6 +277,17 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
                  out_all["ev"]["branch_conflict"], pred_all, drift=D_t,
                  p=TriageParams(conf_hi_a=cfg.conf_hi_a, tau_acc=cfg.tau_acc, q_max=cfg.q_max))
     tier = tri["tier"]
+
+    # --- C7 (SPEC §4.7): A_XAI on this round's Review items + a random 5 % of the batch
+    xlog = {}
+    if cfg.xai != "off":
+        xlog, agree = _xai_step(cfg, st, out_all, head_log, x_all, tier[:nb], nb, nq, yb)
+        if cfg.xai == "gate":       # A6: agreement enters the rules; rows without A_XAI get agree_lo = 0
+            tri = triage(out_all["conf"], out_all["ev"]["n"], out_all["ev"]["d_ED"],
+                         out_all["ev"]["branch_conflict"], pred_all, drift=D_t, agree=agree,
+                         p=TriageParams(conf_hi_a=cfg.conf_hi_a, tau_acc=cfg.tau_acc, q_max=cfg.q_max))
+            xlog["xai_rerouted"] = int((tri["tier"][:nb] != tier[:nb]).sum())
+            tier = tri["tier"]
     tb, tq = tier[b_idx], tier[q_idx]
     yb_np = yb.numpy().astype(int)
 
@@ -324,6 +363,7 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
             "buffer_frac_attack": float(st.buffer.y.float().mean()) if len(st.buffer) else None}
            if st.buffer is not None else {}),
         "_tier": tb,
+        **xlog,
     }
     return out_b, head_log, tlog
 
@@ -377,6 +417,7 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         st.drift = DriftMonitor()
         if cfg.drift_scope == "both":
             st.drift_all = DriftMonitor()
+    st.seed = seed
     if cfg.buffer == "reservoir":
         st.buffer = StratifiedReservoir(cap=int(cfg.buffer_mult * len(st.x0)), seed=seed)   # SPEC §4.6
     if cfg.anchor_track:
@@ -406,6 +447,7 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
             x_left, y_left = x_left[m:], y_left[m:]
             tagb, tag_left = tag_left[:m], tag_left[m:]
 
+        st.t = t
         if cfg.triage:
             out, head_log, tlog = _triage_round(cfg, st, xb, yb, device)
             pred = out["pred"]

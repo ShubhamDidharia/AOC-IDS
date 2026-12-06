@@ -170,3 +170,46 @@
 - **Done-when (dev proxy, binding cap):** A5 within ±0.5 F1 and ±1 pp FPR of A4 → max |ΔF1| 0.16, max |ΔFPR| 0.69 pp → **PASS**. Last-round time ≤ 1.2× first → 1.12 / 1.11 / 1.19 → **PASS** (wall-clock on a shared CPU, noisy).
 - **Spec issue — timing criterion vs N_max = 3·|X0|:** on the full NSL stream about 1,500 samples are accepted per round, so the reservoir reaches 3·|X0| ≈ 75.6k only around round 50 of 51. The last-round pool (≈ 4·|X0| ≈ 100k) is then ≈ 4× the first-round pool (≈ 26.7k), and per-round cost scales with the pool, so "last ≤ 1.2× first" cannot hold at the spec cap; A5 ≈ A4 for almost the whole stream. The grid values {2, 3, 4} (§7.3) have the same problem. Flat cost needs N_max ≲ 0.3·|X0| on NSL. Not changed — needs a decision.
 - **Decision (user, 2026-12-06): A5 uses `buffer_mult = 0.2`** (DEVIATION; the flag default stays 3.0 = spec). Dev result files relabelled: the 0.2 runs are now the untagged A5 files, the spec-cap runs carry tag `m3` (each JSON's `config.buffer_mult` records what ran). §7.3 grid values for buffer_mult {2, 3, 4} do not bind on NSL either; if the grid is run, its buffer_mult axis needs values ≤ 0.3.
+
+## Phase 6 — DONE (stretch): IG completeness and R² pass; the XAI gate does not help → XAI kept as analyst-queue explanations only  (2026-12-06)
+- **Started by user decision.** Dependency: `lightgbm` 4.7.0 installed (user choice: lightgbm only, **no `shap` package**).
+- **What changed:** `ueft/xai.py` (SPEC §4.7):
+  - F(x) = z(x), differentiable through the backbone in float64; straight-through max over prototypes.
+  - IG: baseline = mean of the X0-normal inputs, 32 steps, trapezoid rule, completeness check per sample.
+  - Surrogate: LightGBM regressor for z on ≤ 20k pool rows, R² on a 10 % hold-out; if R² < 0.8, A_XAI = NaN, so agree_lo = 0.
+  - TreeSHAP: LightGBM's exact `pred_contrib`.
+  - A_XAI as in §4.7.
+  - Explained set: the Review tier plus a random 5 % of each batch (RNG seed + 404).
+- **Wiring:**
+  - Flag `--xai {off,explain,gate}`; `xai` requires triage.
+  - `explain` logs only and leaves routing unchanged.
+  - `gate` re-runs triage with agree_lo; samples with no A_XAI get agree_lo = 0. Preset **A6** = A5 + `xai gate`.
+  - Per-round JSON fields: `xai_n`, `xai_n_review`, `xai_r2`, `xai_ig_complete`, `xai_A_mean`, `xai_A_wrong`, `xai_A_right`, `xai_sec`, `xai_rerouted`.
+- **Implementation choices (spec silent), recorded as deviations:**
+  - (a) TreeSHAP comes from LightGBM `pred_contrib`, not the `shap` package. Both compute exact TreeSHAP.
+  - (b) Each |attribution| vector is L1-normalised before computing A_XAI, so A_XAI compares the importance pattern. IG and SHAP use different baselines, so their raw magnitudes are not comparable.
+  - (c) The completeness tolerance is max(5 % · |F(x) − F(x′)|, 1e-3).
+  - (d) A6 builds on A5, so it carries A5's deviations (classwise T, `psi_ref pred_normal`, `drift_scope both`, buffer_mult 0.2).
+- **Tests:** `pytest -q` → 36 passed in 44 s. New `test_xai.py`:
+  - z_torch matches the head's z.
+  - IG converges to completeness (K = 1 toy; the toy's very sharp decoder mixture needs 128 steps; real runs pass at 32).
+  - A_XAI is bounded, scale-free and sign-free.
+  - R² < 0.8 gives NaN.
+  - The surrogate fits, TreeSHAP is additive and finds the informative features.
+- **Dev runs (NSL, seeds 5009–5011, 20k stream), A6 vs A5:**
+
+  | seed | A5 F1 / FPR | A6 F1 / FPR | IG complete (weighted; worst round) | surrogate R² (min) | A_XAI wrong / right pseudo-labels | rerouted per round | XAI s per round |
+  |---|---|---|---|---|---|---|---|
+  | 5009 | 90.82 / 21.07 | 90.83 / 21.05 | 0.993; 0.982 | 0.996 | 0.180 / 0.272 | 72 | 2.0 |
+  | 5010 | 89.17 / 26.76 | 89.18 / 26.75 | 0.991; 0.978 | 0.997 | 0.134 / 0.223 | 75 | 2.3 |
+  | 5011 | 91.23 / 18.64 | 91.33 / 18.30 | 0.973; 0.954 | 0.991 | 0.149 / 0.238 | 80 | 1.5 |
+  | mean ± SD | 90.41 ± 1.09 / 22.16 ± 4.17 | 90.45 ± 1.12 / 22.03 ± 4.31 | | | | | |
+
+  - The accept rate drops by about 3.5 pp (0.755 → 0.718 mean). Accept precision is unchanged (min ≥ 0.986).
+- **Done-when (dev proxy):**
+  - IG completeness on ≥ 95 % of explained samples: 97.3–99.3 % per seed, and ≥ 95.4 % in every round → **PASS**.
+  - Surrogate R² is logged: 0.991–0.998, so no NaN rounds.
+  - A6 vs A5 is reported: ΔF1 +0.04, ΔFPR −0.13 pp, both well within seed SD → **no meaningful gain**.
+- **Reading:** A_XAI is informative. It is consistently lower on wrong pseudo-labels than on right ones (≈ 0.15 vs 0.24). But the samples it reroutes, about 75 per round and taken out of Accept, are a small share of each batch, and Accept was already about 99 % precise. So there is almost nothing left for this signal to clean.
+- **Fallback applied (SPEC §6 Phase 6):** XAI is kept as **analyst-queue explanations only** (`--xai explain` on the core/full arms). A6 (`xai gate`) stays as the reported ablation arm.
+- **Open issues for Phase 7 / Kaggle:** XAI adds about 2 s per round on CPU; it is not run on UNSW yet; confirm A6 ≈ A5 on the full 5-seed runs.
