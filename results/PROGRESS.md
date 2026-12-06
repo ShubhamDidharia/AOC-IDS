@@ -260,3 +260,33 @@
   - The §7.3 grid was not run (accept rate was always ≥ 40 %), so SPEC defaults are frozen. `scripts/grid.py` does not exist.
   - Seen vs unseen recall stays a TODO(spec): no attack-name column.
   - UNSW has never been run locally for A1–A6, so the first UNSW numbers will come from Kaggle.
+
+## Close-out before the Kaggle run  (2026-12-06)
+Loose ends from Phases 0–7 fixed; everything below is ready for the full runs.
+- **§7.3 grid: `scripts/grid.py` (new).**
+  - Runs A5 × 27 configs + A0 on NSL, tuning seeds 101/102.
+  - Grid axes: tau_acc {0.4, 0.5, 0.6} × conf_hi_a {0.5, 0.6, 0.7} × buffer_mult {0.1, 0.2, 0.3}.
+  - Selection: lowest pooled **stream** FPR among configs with stream F1 ≥ A0's stream F1, using stream ground truth only. If no config qualifies, the defaults are kept.
+  - Writes `results/grid/winner.json` and `results/tables/grid.md` (the table only for the full grid).
+  - `run_arms.sh` has a new first stage `grid` and applies the winner's flags to every later run.
+  - After Kaggle: freeze the winner in the `ueft/config.py` presets (§7.3).
+  - **DEVIATION:** buffer_mult uses {0.1, 0.2, 0.3} instead of the spec's {2, 3, 4}, which never bind on NSL (Phase 5).
+  - Smoke-tested locally (4k stream rows, 2 rounds): all 56 runs completed and selection worked. With only 2 rounds the configs barely differ, so the defaults were kept.
+  - Expectation: dev PL precision of A3/A5 (73–76 %) is below A0's (≈ 80 %), so the full grid may also keep the defaults. That is a valid, reportable outcome.
+- **Deviation evidence:** new `run_arms.sh` stage `deviations` runs the spec setting next to each choice:
+  - A1 `--prototypes auto` (NSL and UNSW; closes the Phase 1 "confirm on Kaggle" item);
+  - A3 `--calib single`;
+  - A3 `--fix_pi 0.5`;
+  - A5 `--buffer_mult 3`.
+  - These appear in table §7 of `main.md`.
+- **Zero-day recall (§9):** a true seen/unseen split is impossible because the files have labels5 only. `aggregate.py` §5 now reports a **proxy**: R2L test recall on the S2 family-holdout stream, ≥ 90 % and paired drop vs A0 ≤ 2 pp. The TODO comments are replaced by this note.
+  - Dev result: A3 74.85 %, −4.03 pp vs A0 → FAIL (3 seeds, 10 rounds).
+- **Stale local file:** `results/A0_nsl_5009.json` (local CPU full run) and `results/logs/` moved to `results/local_cpu/`. They are no longer picked up by `--skip_existing` or by the aggregator, so they won't mix with the Kaggle GPU runs.
+- **GPU readiness (checked by reading, not run — no CUDA here):** stream labels and predictions stay on CPU, and model inputs are moved to the device. Every numpy conversion either goes through `.cpu()` or uses a CPU tensor (predictions, stream labels). The XAI path moves pool tensors to CPU before LightGBM.
+- **Tests:** `pytest -q` → 36 passed in 46 s. The dev aggregate was regenerated.
+- **Left for the Kaggle run (needs the full data or a GPU, not code):**
+  - Phase 0 reproduction numbers and the UNSW epochs choice (G9).
+  - The grid winner.
+  - All Done-when verdicts.
+  - Hardware and runtime in REPRO.md.
+- **Recorded decisions that stay as they are:** Phase 1's operating-point question (π / threshold beyond the spec) was answered by the π = 0.5 test in Phase 3 (not adopted). The Phase 3 and 4 FAILs are recorded negative results.

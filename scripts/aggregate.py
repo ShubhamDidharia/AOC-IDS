@@ -93,7 +93,8 @@ def main_tables(G) -> list[str]:
     rows = [[arm, str(len(runs))] + [ms([(r["final"].get("per_family_recall") or {}).get(f) for r in runs]) for f in FAMILIES]
             for (arm, ds, _, _), runs in sorted(static.items()) if ds == "nsl"]
     out += table(["arm", "n"] + FAMILIES, rows)
-    out += ["", "TODO(spec): seen vs unseen (zero-day) recall needs the attack-name column, absent from the provided files."]
+    out += ["", "Seen vs unseen (zero-day) recall cannot be split: the provided files carry only `labels5` (no attack "
+            "names). §5 reports a proxy from the S2 attack-family holdout stream."]
 
     out += ["", "## 3. Stream: pseudo-label quality, triage, cost", "",
             "PL prec = precision of all stream predictions vs stream ground truth (A0/A1: before flipping). "
@@ -178,6 +179,22 @@ def criteria_table(G) -> list[str]:
             e3, e0 = mean(arm, ds, "ece"), mean("A0", ds, "ece")
             if np.isfinite(e0):
                 rows.append([f"{ds} ECE < A0 ({e0:.2f})", arm, f"{e3:.2f}", "PASS" if e3 < e0 else "FAIL"])
+        # Zero-day recall (§9). The files have no attack-name column, so true "unseen" attacks cannot be isolated;
+        # PROXY: R2L test recall on S2 (R2L absent from X0 and the first half of the stream), paired with A0.
+        a0z = {r["seed"]: (r["final"].get("per_family_recall") or {}).get("R2L")
+               for r in G.get(("A0", ds, "", "family_holdout"), [])}
+        for arm in ("A3", "A5"):
+            runs = G.get((arm, ds, "", "family_holdout"), [])
+            if not runs:
+                continue
+            z = {r["seed"]: (r["final"].get("per_family_recall") or {}).get("R2L") for r in runs}
+            zm = 100 * float(np.mean([v for v in z.values() if v is not None]))
+            rows.append([f"{ds} zero-day recall ≥ 90 % (PROXY: S2 held-out R2L)", arm, f"{zm:.2f}",
+                         "PASS" if zm >= 90 else "FAIL"])
+            d = [100 * (z[k] - a0z[k]) for k in z if k in a0z and z[k] is not None and a0z[k] is not None]
+            if d:
+                rows.append([f"{ds} zero-day recall drop vs A0 ≤ 2 pp (PROXY)", arm, f"{np.mean(d):+.2f}",
+                             "PASS" if np.mean(d) >= -2 else "FAIL"])
         if ("A5", ds, "", "none") in G:
             rr = [sec_ratio(r) for r in G[("A5", ds, "", "none")]]
             rows.append([f"{ds} cost per round flat (last/first ≤ 1.2)", "A5", f"{np.nanmean(rr):.2f}",

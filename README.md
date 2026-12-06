@@ -50,6 +50,8 @@ bash scripts/run_arms.sh                  # all arms x {nsl, unsw} x 5 seeds + s
 python scripts/aggregate.py --plots results/plots   # -> results/tables/main.md, results/plots/plot1-6
 ```
 `STAGES="arms shift"` etc. selects parts of `run_arms.sh`; finished runs are skipped, so it can be resumed.
+The first stage, `grid` (`python scripts/grid.py`), is the §7.3 hyperparameter grid on tuning seeds 101/102, selected
+on stream ground truth only; its winner (`results/grid/winner.json`) is applied to every later run.
 Local reduced runs: `ARMS="A0 A3" bash scripts/run_dev.sh` (NSL, 3 seeds, 20k stream rows) — dev proxies only.
 
 ## Citation

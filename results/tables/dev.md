@@ -26,7 +26,7 @@ All values in %, mean ± SD over seeds; ECE ×100; seconds = total wall-clock pe
 | A5 | 3 | 93.82 ± 0.63 | 100.00 ± 0.00 | 99.56 ± 0.75 | 99.17 ± 1.44 |
 | A6 | 3 | 93.82 ± 0.65 | 100.00 ± 0.00 | 99.54 ± 0.80 | 99.17 ± 1.44 |
 
-TODO(spec): seen vs unseen (zero-day) recall needs the attack-name column, absent from the provided files.
+Seen vs unseen (zero-day) recall cannot be split: the provided files carry only `labels5` (no attack names). §5 reports a proxy from the S2 attack-family holdout stream.
 
 ## 3. Stream: pseudo-label quality, triage, cost
 
@@ -82,6 +82,8 @@ Hypotheses, not promises. A row that fails is reported as a negative result (§9
 | nsl F1 drop vs A0 ≤ 1.0 | A5 | +0.73 | PASS |
 | nsl Accept-precision trend non-decreasing (slope ×100/round) | A5 | +0.019 | PASS |
 | nsl ECE < A0 (61.37) | A5 | 8.63 | PASS |
+| nsl zero-day recall ≥ 90 % (PROXY: S2 held-out R2L) | A3 | 74.85 | FAIL |
+| nsl zero-day recall drop vs A0 ≤ 2 pp (PROXY) | A3 | -4.03 | FAIL |
 | nsl cost per round flat (last/first ≤ 1.2) | A5 | 1.13 | PASS |
 
 ## 6. Shift streams (§7.2)

@@ -98,7 +98,8 @@ def final_metrics(y, pred, score, conf, family=None) -> dict:
         out["per_family_recall"] = {
             str(f): float((pred[fam == f] == 1).mean()) for f in sorted(set(fam)) if f != "normal"
         }
-        # TODO(spec): "seen vs unseen" split (§8) needs the labels9 / attack-name column, absent from PKDD files.
+        # "Seen vs unseen" (§8) cannot be split: the PKDD files carry labels5 only (no attack names).
+        # scripts/aggregate.py reports a proxy instead: R2L recall on the S2 family-holdout stream.
     return out
 
 
