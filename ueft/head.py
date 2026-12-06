@@ -161,24 +161,30 @@ def log_odds_attack(s, fit: dict) -> np.ndarray:
     return la - ln
 
 
-def posterior_head(protos, model, x_train, y_train, x_test, fix_pi: float | None = None) -> dict:
-    """C1 decision head. `protos` holds the current per-branch centroids (ueft.prototypes).
-
-    Keys: pred (torch int32), z (fused log-odds = s_G, SPEC §4.2), logit_en, logit_de,
-    p_attack = sigmoid(z) (uncalibrated; C3 adds T), mode_en (k*), score_en/score_de, fits.
-    """
+def fit_posterior(protos, model, x_train, y_train, fix_pi: float | None = None) -> dict:
+    """EM fit per branch on the training-pool scores, initialised from the pseudo-labels (G3)."""
     from .prototypes import assign, embed  # local import avoids a cycle
 
-    v_tr, v_te = embed(model, x_train), embed(model, x_test)
+    v_tr = embed(model, x_train)
     y_tr = y_train.detach().cpu().numpy() if torch.is_tensor(y_train) else np.asarray(y_train)
-    out, logits = {"fits": {}}, {}
+    return {b: em_two_gauss(assign(v_tr[b], protos.cents[b])[0], y_tr, fix_pi=fix_pi) for b in ("en", "de")}
+
+
+def apply_posterior(protos, fits: dict, model, x) -> dict:
+    """Score x with fixed prototypes + fits.
+
+    Keys: pred (torch int32), z (fused log-odds = s_G, SPEC §4.2), logit_en, logit_de,
+    p_attack = sigmoid(z) (uncalibrated; C3 adds T), mode_en/mode_de (k*), score_en/score_de,
+    v_en (normalised encoder embedding, for d_M), fits.
+    """
+    from .prototypes import assign, embed
+
+    v = embed(model, x)
+    out, logits = {"fits": fits, "v_en": v["en"]}, {}
     for b in ("en", "de"):
-        s_tr, _ = assign(v_tr[b], protos.cents[b])
-        s_te, k_te = assign(v_te[b], protos.cents[b])
-        fit = em_two_gauss(s_tr, y_tr, fix_pi=fix_pi)
-        logits[b] = log_odds_attack(s_te, fit)
-        out["fits"][b] = fit
-        out[f"score_{b}"], out[f"mode_{b}"], out[f"logit_{b}"] = s_te, k_te, logits[b]
+        s, k = assign(v[b], protos.cents[b])
+        logits[b] = log_odds_attack(s, fits[b])
+        out[f"score_{b}"], out[f"mode_{b}"], out[f"logit_{b}"] = s, k, logits[b]
         out[f"pred_{b}"] = (logits[b] > 0).astype("int32")
     z = (logits["en"] + logits["de"]) / 2.0
     out["z"] = z
@@ -186,3 +192,8 @@ def posterior_head(protos, model, x_train, y_train, x_test, fix_pi: float | None
     out["p_attack"] = 1.0 / (1.0 + np.exp(-np.clip(z, -500, 500)))
     out["pred"] = torch.from_numpy((z > 0).astype("int32"))
     return out
+
+
+def posterior_head(protos, model, x_train, y_train, x_test, fix_pi: float | None = None) -> dict:
+    """C1 decision head = fit on the training pool, then apply to x_test."""
+    return apply_posterior(protos, fit_posterior(protos, model, x_train, y_train, fix_pi), model, x_test)

@@ -23,6 +23,9 @@ class Config:
     head: str = "legacy"            # SPEC §4.1: legacy (G3/G4) | posterior (C1)
     prototypes: str = "1"           # SPEC §4.1: '1' | 'auto' (silhouette K selection)
     proto_ema: float = 0.3          # SPEC §4.1 step 3: centroid EMA weight alpha
+    evidence: bool = False          # SPEC §4.2 C2 (posterior head only)
+    calibrate: bool = False         # SPEC §4.3 C3 (posterior head only)
+    calib: str = "single"           # single = SPEC §4.3; classwise = DEVIATION (T_n, T_a), see calibration.py
     scaler: str = "per_split"       # SPEC §2 G7
     shift: str = "none"             # SPEC §7.2; builders arrive in Phase 4
     # run management
@@ -76,6 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--head", choices=["legacy", "posterior"], default=None)
     p.add_argument("--prototypes", choices=["1", "auto"], default=None)
     p.add_argument("--proto_ema", type=float, default=None)
+    p.add_argument("--evidence", dest="evidence", action="store_const", const=True, default=None)
+    p.add_argument("--no-evidence", dest="evidence", action="store_const", const=False)
+    p.add_argument("--calibrate", action="store_const", const=True, default=None)
+    p.add_argument("--calib", choices=["single", "classwise"], default=None)
     p.add_argument("--scaler", choices=["per_split", "train_fit"], default=None)
     p.add_argument("--shift", choices=["none"], default=None)
     p.add_argument("--arm", type=str, default=None)
@@ -100,4 +107,7 @@ def parse_config(argv=None) -> Config:
         if v is None:
             continue
         setattr(cfg, k, _parse_seeds(v) if k == "seeds" else v)
+    if (cfg.evidence or cfg.calibrate) and cfg.head != "posterior":
+        # TODO(spec): §4.2 allows a legacy s_G, but no arm needs evidence/calibration on the legacy head.
+        raise SystemExit("--evidence/--calibrate need --head posterior")
     return cfg

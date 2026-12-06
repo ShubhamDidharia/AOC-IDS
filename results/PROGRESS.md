@@ -40,3 +40,25 @@
   - Any fix to the operating point (e.g. fixing π, or a threshold other than z > 0) is not in the spec; needs your decision.
 - **Decision (user, 2026-12-06): apply the spec fallback.** The `A1` preset is now `head=posterior, prototypes=1` (`ueft/config.py`); A3+ inherit K = 1. Multi-prototype K = auto stays available via `--prototypes auto`. Dev result files were relabelled to match: K = auto runs → tag `kauto`, K = 1 runs → the untagged A1 files (each JSON's `config.prototypes` records what actually ran). Negative result to report: on the dev runs, multi-prototype anchors did not lower FPR.
 - **Still to confirm on Kaggle:** A0 vs A1 (K=1) vs A1 `--prototypes auto` on the full runs.
+
+## Phase 2 — PASSED with deviation `--calib classwise` (spec single-T fails the reliability check)  (2026-12-06)
+- **What changed:** `ueft/evidence.py` (s_G = z; Δ_ED + branch_conflict; per-prototype Mahalanobis with Ledoit–Wolf, centred on μ_k*, refit each round on the anchor pool; n(x) = anchor-pool CDF); `ueft/calibration.py` (T by bounded NLL search on X0 with true labels, T ∈ [0.05, 20]; p_cal, conf = |2p−1|, entropy, ECE with 15 bins on p_cal, reliability per conf decile); head split into `fit_posterior` / `apply_posterior`; flags `--evidence/--no-evidence`, `--calibrate` (posterior head only). Per-round JSON: `T`, NLL on X0 at T=1 and at T, `evidence{…}`, `calib{ece_stream, conf_mean, H_mean, reliability}`. Final: `ece` (top-label, on p_cal), `ece_p`, `ece_uncal`, `T`, test `evidence`, pooled `stream_reliability`.
+- **Tests:** `pytest -q` → 12 passed in 51 s. New: T lowers NLL vs T=1; entropy/conf/ECE identities; Mahalanobis = `scipy.spatial.distance.mahalanobis` to 1e-8; n(x) ∈ [0, 1]; branch disagreement.
+- **Behaviour unchanged:** A1 + `--evidence --calibrate` (tag `p2`) gives identical confusion counts and per-round pseudo-labels to A1 on all 3 dev seeds.
+- **Done-when (dev runs, NSL, seeds 5009–5011, 20k stream):**
+  - Test ECE(p_cal) < ECE(A0 conf): 0.21 / 0.19 / 0.23 vs 0.62 / 0.59 / 0.62 → **PASS**. But the *uncalibrated* posterior is better still (0.12 / 0.11 / 0.08): temperature scaling makes ECE worse.
+  - Stream error rate rises as conf falls (monotone-ish): pooled error per conf decile, low → high, seed 5009 = 0.21, 0.03, 0.03, 0.19, 0.88, 0.44, 0.04, 0.00, 0.01, 0.03 (same shape on all seeds) → **FAIL**.
+- **Diagnosis:** T sits at its upper bound (20) in every round; X0 NLL falls from 3.3–15 at T=1 to 0.5–1.0 at T=20, so it would go higher. Cause: the fitted normal component is very narrow (σ_n ≈ 0.003 vs σ_a ≈ 0.036), so z is bounded for predicted normals (z ∈ [−4.3, 0]) and unbounded for predicted attacks (up to ≈ 3,100). One temperature cannot fit both: every predicted normal ends up at conf ≈ 0.09 although only ≈ 2% of them are wrong. Within predicted attacks, error falls monotonically with |z| (0.94, 0.84, 0.29, 0.05, 0, … by decile, seed 5011 held-out stream rows) — the signal is there, the single-T conf just folds the two classes together.
+- **Evidence signals look useful:** branch conflict on 9–20% of test samples; error 24–36% with conflict vs 7.5–8% without. Novelty adds little for predicted normals with K=1 (almost none reach n ≥ 0.95).
+- **Consequence for Phase 3 if unchanged:** conf_hi = ramp(conf; 0.6, 0.9) is unreachable for predicted normals (needs |z| ≥ 28 at T=20; their max is 4.3), so Accept would contain attacks only.
+- **Decision (user, 2026-12-06): add class-conditional temperature as `--calib classwise`** (default stays `single` = spec). p_cal = σ(z/T_n) for z ≤ 0, σ(z/T_a) for z > 0; each T fit by NLL over log T on the X0 samples on that side; T_n ∈ [0.05, 20], T_a ∈ [0.05, 1e4]. Sign-preserving and monotone, so predictions are unchanged. New test `test_classwise_temperature`; `pytest -q` → 13 passed in 58 s.
+- **Rerun with `--calib classwise` (tag `p2cw`, same 3 dev seeds):** predictions identical to A1 on all seeds. T_n ≈ 0.8–1.0, T_a ≈ 65–960 (varies by round).
+
+  | seed | ECE A0 conf | ECE uncalibrated | ECE single T | **ECE classwise** | stream error per conf decile, low → high |
+  |---|---|---|---|---|---|
+  | 5009 | 0.624 | 0.122 | 0.212 | **0.047** | 0.96, 0.69, 0.12, 0.02, 0.02, 0.02, 0.01, 0.01, 0.00, 0.00 |
+  | 5010 | 0.593 | 0.114 | 0.190 | **0.095** | 0.87, 0.40, 0.05, 0.03, 0.02, 0.01, 0.01, 0.00, 0.00, 0.00 |
+  | 5011 | 0.624 | 0.079 | 0.228 | **0.109** | 0.87, 0.30, 0.03, 0.02, 0.01, 0.01, 0.02, 0.00, 0.00, 0.00 |
+
+- **Done-when with `--calib classwise` (dev proxy):** test ECE(p_cal) < ECE(A0 conf) → 0.084 vs 0.614 (mean) → **PASS**. Stream error rises monotonically as conf falls → **PASS** on all 3 seeds. The lowest-conf decile is 87–96% wrong, almost all predicted attacks that are really normal: exactly what the Phase 3 gate should keep out of training.
+- **Decision (user, 2026-12-06): gated arms (A2, A3 and later) use `--calib classwise`.** Phase 3 bakes it into those presets. With single T no predicted normal can reach conf_hi (see diagnosis above).

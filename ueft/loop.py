@@ -22,8 +22,10 @@ from torch.utils.data import DataLoader, TensorDataset
 from .backbone import AE, BS, LR, TEM, CRCLoss, setup_seed
 from .config import Config
 from .data import Dataset, split_labelled_stream
-from .head import legacy_head, posterior_head
-from .metrics import final_metrics, minmax, pseudo_label_metrics
+from . import calibration as cal
+from .evidence import MahalanobisNovelty, evidence_vector
+from .head import apply_posterior, fit_posterior, legacy_head
+from .metrics import ece_confidence, final_metrics, minmax, pseudo_label_metrics
 from .prototypes import Prototypes, assign, embed, mode_service_table
 
 
@@ -41,6 +43,8 @@ class OnlineState:
     sec_initial: float = 0.0
     protos: Prototypes | None = None   # C1 (posterior head only)
     proto_info: dict = field(default_factory=dict)
+    stream_conf: list = field(default_factory=list)      # C3 logging: conf / correctness on the stream
+    stream_correct: list = field(default_factory=list)
 
 
 def _train(model, optimizer, criterion, loader, n_epochs, device, log=None):
@@ -103,11 +107,61 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
         out = legacy_head(normal_temp, normal_recon_temp, st.x_pool, st.y_det, x, model)
         return out, {"K": 1}
     # posterior head (C1): prototypes follow the current model on the anchor pool (G2)
-    moved = st.protos.update(embed(model, _x0_normal(st)))
-    out = posterior_head(st.protos, model, st.x_pool, st.y_det, x)
+    v_anchor = embed(model, _x0_normal(st))
+    moved = st.protos.update(v_anchor)
+    fits = fit_posterior(st.protos, model, st.x_pool, st.y_det)
+    out = apply_posterior(st.protos, fits, model, x)
     hist = np.bincount(out["mode_en"], minlength=st.protos.k["en"]).tolist()
-    return out, {"K": dict(st.protos.k), "proto_cos_old_new": moved, "fits": out["fits"],
-                 "mode_hist_en": hist}
+    hlog = {"K": dict(st.protos.k), "proto_cos_old_new": moved, "fits": fits, "mode_hist_en": hist}
+    if cfg.evidence:   # C2 (SPEC §4.2): logged only until triage (Phase 3) uses it
+        nov = MahalanobisNovelty(v_anchor["en"], st.protos.cents["en"])
+        out["ev"] = evidence_vector(out, nov)
+    if cfg.calibrate:  # C3 (SPEC §4.3): T fit on X0 scores with their true labels
+        z0 = apply_posterior(st.protos, fits, model, st.x0)["z"]
+        y0 = st.y0.detach().cpu().numpy()
+        if cfg.calib == "classwise":   # DEVIATION, see ueft/calibration.py
+            T_n, T_a = cal.fit_temperature_classwise(z0, y0)
+            T = {"n": T_n, "a": T_a}
+            out["p_cal"] = cal.p_cal_classwise(out["z"], T_n, T_a)
+            nll_T = cal.nll_classwise(z0, y0, T_n, T_a)
+        else:
+            T = cal.fit_temperature(z0, y0)
+            out["p_cal"] = cal.p_cal(out["z"], T)
+            nll_T = cal.nll(z0, y0, T)
+        out["T"] = T
+        out["conf"] = cal.confidence(out["p_cal"])
+        out["H"] = cal.entropy(out["p_cal"])
+        hlog.update(T=T, nll_x0_T1=cal.nll(z0, y0, 1.0), nll_x0_T=nll_T)
+    return out, hlog
+
+
+def _signal_log(out: dict, y_true) -> dict:
+    """Per-round C2/C3 summaries against stream ground truth (logging only, SPEC §2 G1)."""
+    y = np.asarray(y_true.detach().cpu().numpy() if torch.is_tensor(y_true) else y_true).astype(int)
+    pred = out["pred"].numpy().astype(int)
+    wrong = pred != y
+    rec = {}
+    if "ev" in out:
+        ev = out["ev"]
+        c, n = ev["branch_conflict"], ev["n"]
+        hi_nov_n = (n >= 0.95) & (pred == 0)
+        rec["evidence"] = {
+            "d_ED_mean": float(ev["d_ED"].mean()), "conflict_rate": float(c.mean()),
+            "err_conflict": float(wrong[c].mean()) if c.any() else None,
+            "err_no_conflict": float(wrong[~c].mean()) if (~c).any() else None,
+            "n_p50": float(np.median(n)), "n_p95": float(np.quantile(n, 0.95)),
+            "frac_predN_nov95": float(hi_nov_n.mean()),
+            "err_predN_nov95": float(wrong[hi_nov_n].mean()) if hi_nov_n.any() else None,
+            "err_predN_nov_lo": float(wrong[(pred == 0) & ~hi_nov_n].mean()) if ((pred == 0) & ~hi_nov_n).any() else None,
+        }
+    if "p_cal" in out:
+        p = out["p_cal"]
+        rec["calib"] = {
+            "ece_stream": float(cal.ece_prob(p, y)), "conf_mean": float(out["conf"].mean()),
+            "H_mean": float(out["H"].mean()),
+            "reliability": cal.reliability_by_conf_decile(out["conf"], ~wrong),
+        }
+    return rec
 
 
 def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
@@ -180,6 +234,10 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         predicted_labels = torch.as_tensor(pred, device=device, dtype=torch.long)
         st.y_det = torch.cat((st.y_det, predicted_labels))
         pl = pseudo_label_metrics(yb, pred)                  # logging only; measured before flipping
+        sig = _signal_log(out, yb)
+        if "conf" in out:
+            st.stream_conf.append(out["conf"])
+            st.stream_correct.append(pred.numpy() == yb.numpy())
 
         # RandomFlip (G5); always draws from the global RNG exactly like the original
         train_lbl = pred.clone()
@@ -194,7 +252,7 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         _train(model, optimizer, criterion, loader, cfg.epoch_1, device, vlog)
 
         rec = {"t": t, "n_stream": int(len(xb)), **pl, "flip_n": num_zero,
-               "tier_frac": None, "accept_precision": None, "T": None, **head_log,
+               "tier_frac": None, "accept_precision": None, "T": None, **head_log, **sig,
                "D_t": None, "psi_frozen": None, "pool_size": int(len(st.x_pool)),
                "sec": time.time() - t_round}
         st.rounds.append(rec)
@@ -207,12 +265,27 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
 def final_eval(cfg: Config, st: OnlineState, x_test, y_test, device, family=None) -> tuple[dict, dict]:
     """The single end-of-stream test evaluation (SPEC §0.4, §8)."""
     out, head_log = _predict(cfg, st, x_test.to(device))
+    y = np.asarray(y_test.detach().cpu().numpy() if torch.is_tensor(y_test) else y_test).astype(int)
     if cfg.head == "legacy":
         # A0 "confidence" for ECE = min-max-normalised raw density difference (SPEC §4.3)
-        conf = minmax(out["conf_raw"])
+        score, conf = out["s_G"], minmax(out["conf_raw"])
+    elif "p_cal" in out:
+        # calibrated posterior; top-label confidence max(p, 1-p) for the ECE comparable with A0
+        score, conf = out["p_cal"], np.maximum(out["p_cal"], 1.0 - out["p_cal"])
     else:
-        # uncalibrated posterior of the predicted class (C3 temperature arrives in Phase 2)
-        conf = np.maximum(out["p_attack"], 1.0 - out["p_attack"])
-    fm = final_metrics(y_test, out["pred"], out["s_G"], conf, family)
+        score, conf = out["s_G"], np.maximum(out["p_attack"], 1.0 - out["p_attack"])
+    fm = final_metrics(y_test, out["pred"], score, conf, family)
+    if cfg.head == "posterior":
+        fm["ece_uncal"] = ece_confidence(np.maximum(out["p_attack"], 1.0 - out["p_attack"]),
+                                         out["pred"].numpy() == y)
+        fm["ece_p_uncal"] = cal.ece_prob(out["p_attack"], y)
+    if "p_cal" in out:
+        fm["ece_p"] = cal.ece_prob(out["p_cal"], y)   # 15 bins on p_cal (SPEC §4.3)
+        fm["T"] = out["T"]
+    if "ev" in out:
+        fm["evidence"] = _signal_log(out, y).get("evidence")
+    if st.stream_conf:  # pooled stream reliability table (SPEC §6 Phase 2 Done-when)
+        fm["stream_reliability"] = cal.reliability_by_conf_decile(
+            np.concatenate(st.stream_conf), np.concatenate(st.stream_correct))
     fm["head"] = {k: v for k, v in head_log.items() if k != "proto_cos_old_new"}
     return fm, out
