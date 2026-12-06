@@ -26,6 +26,12 @@ class Config:
     evidence: bool = False          # SPEC §4.2 C2 (posterior head only)
     calibrate: bool = False         # SPEC §4.3 C3 (posterior head only)
     calib: str = "single"           # single = SPEC §4.3; classwise = DEVIATION (T_n, T_a), see calibration.py
+    fix_pi: float | None = None     # DEVIATION (user decision 2026-12-06): fix EM π_attack (e.g. 0.5); None = SPEC (free π)
+    triage: bool = False            # SPEC §4.4 C4 (forces flip_percent = 0)
+    tau_acc: float = 0.5            # ✱ SPEC §4.4 / §7.3 grid
+    conf_hi_a: float = 0.6          # ✱ SPEC §4.4 / §7.3 grid
+    q_max: int = 2                  # SPEC §4.4 quarantine re-scores before drop
+    review_budget: float = 0.0      # SPEC §4.4 analyst labels (OFF; separate labelled arm only)
     scaler: str = "per_split"       # SPEC §2 G7
     shift: str = "none"             # SPEC §7.2; builders arrive in Phase 4
     # run management
@@ -48,7 +54,14 @@ PRESETS: dict[str, dict] = {
     # K = auto raised test FPR on the dev runs (results/PROGRESS.md). K = auto stays available via
     # `--prototypes auto` (dev results tagged 'kauto'). Later arms built on A1 (A3+) inherit K = 1.
     "A1": dict(head="posterior", prototypes="1"),
-    # TODO(spec): A2..A6 are added in Phases 3-6.
+    # Gated arms use --calib classwise (user decision 2026-12-06, results/PROGRESS.md Phase 2).
+    # A2 = gate only, single centroid. A3 = A1 + gate; with the Phase 1 K = 1 fallback A3 has the
+    # same flags as A2 (kept as a separate name so tables line up with SPEC §5).
+    "A2": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+               triage=True, flip_percent=0.0),
+    "A3": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+               triage=True, flip_percent=0.0),
+    # TODO(spec): A4..A6 are added in Phases 4-6.
 }
 
 
@@ -83,6 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-evidence", dest="evidence", action="store_const", const=False)
     p.add_argument("--calibrate", action="store_const", const=True, default=None)
     p.add_argument("--calib", choices=["single", "classwise"], default=None)
+    p.add_argument("--fix_pi", type=float, default=None)
+    p.add_argument("--triage", action="store_const", const=True, default=None)
+    p.add_argument("--tau_acc", type=float, default=None)
+    p.add_argument("--conf_hi_a", type=float, default=None)
+    p.add_argument("--q_max", type=int, default=None)
+    p.add_argument("--review_budget", type=float, default=None)
     p.add_argument("--scaler", choices=["per_split", "train_fit"], default=None)
     p.add_argument("--shift", choices=["none"], default=None)
     p.add_argument("--arm", type=str, default=None)
@@ -107,6 +126,10 @@ def parse_config(argv=None) -> Config:
         if v is None:
             continue
         setattr(cfg, k, _parse_seeds(v) if k == "seeds" else v)
+    if cfg.triage:
+        if not (cfg.evidence and cfg.calibrate):
+            raise SystemExit("--triage needs --evidence and --calibrate")
+        cfg.flip_percent = 0.0          # RandomFlip forced off with triage (SPEC §4.4)
     if (cfg.evidence or cfg.calibrate) and cfg.head != "posterior":
         # TODO(spec): §4.2 allows a legacy s_G, but no arm needs evidence/calibration on the legacy head.
         raise SystemExit("--evidence/--calibrate need --head posterior")

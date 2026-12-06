@@ -62,3 +62,41 @@
 
 - **Done-when with `--calib classwise` (dev proxy):** test ECE(p_cal) < ECE(A0 conf) → 0.084 vs 0.614 (mean) → **PASS**. Stream error rises monotonically as conf falls → **PASS** on all 3 seeds. The lowest-conf decile is 87–96% wrong, almost all predicted attacks that are really normal: exactly what the Phase 3 gate should keep out of training.
 - **Decision (user, 2026-12-06): gated arms (A2, A3 and later) use `--calib classwise`.** Phase 3 bakes it into those presets. With single T no predicted normal can reach conf_hi (see diagnosis above).
+
+## Phase 3 — FAILED on test FPR (dev proxy); other 3 criteria PASS; recorded as a negative result  (2026-12-06)
+- **What changed:** `ueft/triage.py` (memberships, rules, routing with τ_acc and default-deny, risk score R); `loop._triage_round`: batch + quarantine queue scored together, Accept (x, ŷ) → pool, Quarantine re-scored next round and dropped after q_max = 2, Review queue ranked by R and never trained on; optional `--review_budget` (off). Pool = X0 (true labels) ∪ accepted; RandomFlip forced to 0. Flags `--triage --tau_acc --conf_hi_a --q_max --review_budget`; presets **A2**, **A3** (posterior, K = 1, evidence, calibrate, `--calib classwise`, triage, flip 0). Per-round JSON: `tier_frac`, `accept{n, precision, acc, frac_attack}`, `accept_precision`, quarantine in/rescored/promoted/dropped/size, review in/queue size, error rate of Review and Quarantine items.
+- **Implementation choices (spec silent):** Accept winning argmax but below τ_acc → Quarantine; ties broken Review > Quarantine > Accept. "Pseudo-label precision" = attack-class precision TP/(TP+FP), same as A0's `pl_precision`; label accuracy logged alongside (`accept.acc`).
+- **A2 ≡ A3:** with the Phase 1 K = 1 fallback both presets have identical flags; one dev run serves both.
+- **Tests:** `pytest -q` → 20 passed in 41 s. New `test_triage.py`: helpers; each Accept antecedent vetoes Accept; both Quarantine clauses; all three Review clauses; default-deny; τ_acc; tie order; risk sign; quarantine expiry after q_max (items quarantined every round are dropped on their 2nd re-score and never reach the pool).
+- **Dev runs (NSL, seeds 5009–5011, 20k stream), mean ± SD:**
+
+  | arm | acc | F1 | FPR | AUROC | ECE | recall |
+  |---|---|---|---|---|---|---|
+  | A0 | 88.10 ± 2.97 | 89.68 ± 3.01 | **16.54 ± 3.90** | 92.35 | 61.37 | 91.61 |
+  | A1 (posterior, flip on) | 88.19 ± 2.29 | 90.11 ± 1.85 | 20.09 ± 6.30 | 94.06 | 10.50 | 94.45 |
+  | A3 = A2 | 88.47 ± 1.52 | 90.48 ± 1.10 | 21.65 ± 4.00 | 93.54 | 8.83 | 96.14 |
+
+- **Done-when (dev proxy), A3 vs A0:**
+  - Accept-tier precision ≥ A0 pseudo-label precision every round → 0.985–0.999 vs 0.67–0.87, 30/30 rounds → **PASS**. Accept precision stays flat (no decay).
+  - Test FPR A3 < A0 by ≥ 3 pp → 21.65 vs 16.54 (+5.1 pp) → **FAIL**.
+  - Test F1 ≥ A0 − 0.5 → 90.48 vs 89.68 → **PASS**.
+  - Accept rate ≥ 40 % → 71–83 % per round → **PASS**.
+- **Diagnosis:**
+  1. The gate filters labels as intended: Review items are 53–92 % mislabelled, Quarantine 15–58 %, Accept ≈ 1 %.
+  2. Test FPR follows the decision head, not label noise. A1 (noisy, flipped labels) and A3 (clean labels) have the same FPR level; A0's legacy head is lower already in round 0 on the *same* initial model (seed 5010 stream FPR 0.12 vs 0.24). This is the Phase 1 operating-point problem (EM π_attack ≈ 0.6 vs true ≈ 0.47).
+  3. Selection bias on seed 5010: the gate rejects the hard normals (normals predicted as attack), so only "easy" normals enter the pool. The normal component narrows (σ_n 0.0054 → 0.0009), stream FPR climbs 0.24 → 0.39 and Accept drifts towards attack (frac_attack 0.46 → 0.58 vs true 0.47). Seeds 5009/5011 show it mildly.
+- **Open decision:** Phase 3 has no FPR fallback in the spec. Report as negative, or test an operating-point change (not in spec), e.g. posterior with π fixed at 0.5.
+- **Decision (user, 2026-12-06): try π fixed at 0.5.** Added `--fix_pi` (DEVIATION; default None = spec free π). Dev runs tagged `pi05`:
+
+  | arm | acc | F1 | FPR | AUROC | recall |
+  |---|---|---|---|---|---|
+  | A0 | 88.10 ± 2.97 | 89.68 ± 3.01 | **16.54 ± 3.90** | 92.35 | 91.61 |
+  | A1, π free | 88.19 ± 2.29 | 90.11 ± 1.85 | 20.09 ± 6.30 | 94.06 | 94.45 |
+  | A1, π = 0.5 | 87.67 ± 3.12 | 89.36 ± 3.12 | 17.66 ± 7.45 | 93.63 | 91.70 |
+  | A3, π free | 88.47 ± 1.52 | 90.48 ± 1.10 | 21.65 ± 4.00 | 93.54 | 96.14 |
+  | A3, π = 0.5 | 88.16 ± 2.46 | 90.13 ± 2.00 | 20.77 ± 3.55 | 93.55 | 94.91 |
+
+  Per seed, A3 π = 0.5 vs A0 test FPR: 19.1 vs 21.0, 24.9 vs 14.0, 18.4 vs 14.6. Accept precision still ≥ A0 PL precision in 30/30 rounds; accept rate 72–84 %.
+- **Finding:** π = 0.5 brings the *ungated* posterior head close to A0 (17.7 vs 16.5) but barely moves the gated arm (21.7 → 20.8). With the gate on, the main FPR driver is the selection bias: hard normals never enter the pool, the normal component narrows (seed 5010: σ_n 0.0067 → 0.0011) and stream FPR climbs (0.20 → 0.37), while Accept drifts towards attack (frac_attack 0.45 → 0.58 vs true 0.47). Round-0 stream FPR is also still above A0 on seed 5010 (0.20 vs 0.12) with the same initial model, so the fused posterior rule adds some false positives on its own.
+- **Phase 3 status (dev proxy):** test-FPR criterion **FAILED** with and without π = 0.5; the other three criteria pass. `--fix_pi` stays available but off by default. The full Kaggle runs decide the final verdict.
+- **Decision (user, 2026-12-06):** record Phase 3 as FAILED on the test-FPR criterion and stop. Phase 4 starts on the user's request. Defaults unchanged: A2/A3 use free π (`--fix_pi` off).

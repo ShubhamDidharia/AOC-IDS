@@ -27,6 +27,7 @@ from .evidence import MahalanobisNovelty, evidence_vector
 from .head import apply_posterior, fit_posterior, legacy_head
 from .metrics import ece_confidence, final_metrics, minmax, pseudo_label_metrics
 from .prototypes import Prototypes, assign, embed, mode_service_table
+from .triage import ACCEPT, QUARANTINE, REVIEW, TriageParams, triage
 
 
 @dataclass
@@ -45,6 +46,13 @@ class OnlineState:
     proto_info: dict = field(default_factory=dict)
     stream_conf: list = field(default_factory=list)      # C3 logging: conf / correctness on the stream
     stream_correct: list = field(default_factory=list)
+    # C4 queues (SPEC §4.4). q_y / review_y hold stream ground truth for LOGGING only.
+    q_x: torch.Tensor | None = None
+    q_y: np.ndarray | None = None
+    q_count: np.ndarray | None = None
+    review_risk: list = field(default_factory=list)
+    review_y: list = field(default_factory=list)
+    review_pred: list = field(default_factory=list)
 
 
 def _train(model, optimizer, criterion, loader, n_epochs, device, log=None):
@@ -109,7 +117,7 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
     # posterior head (C1): prototypes follow the current model on the anchor pool (G2)
     v_anchor = embed(model, _x0_normal(st))
     moved = st.protos.update(v_anchor)
-    fits = fit_posterior(st.protos, model, st.x_pool, st.y_det)
+    fits = fit_posterior(st.protos, model, st.x_pool, st.y_det, fix_pi=cfg.fix_pi)
     out = apply_posterior(st.protos, fits, model, x)
     hist = np.bincount(out["mode_en"], minlength=st.protos.k["en"]).tolist()
     hlog = {"K": dict(st.protos.k), "proto_cos_old_new": moved, "fits": fits, "mode_hist_en": hist}
@@ -162,6 +170,107 @@ def _signal_log(out: dict, y_true) -> dict:
             "reliability": cal.reliability_by_conf_decile(out["conf"], ~wrong),
         }
     return rec
+
+
+def _slice(out: dict, idx) -> dict:
+    """Rows `idx` of every per-sample array in a head output (recurses into 'ev')."""
+    n = len(out["pred"])
+    res = {}
+    for k, v in out.items():
+        if k == "ev":
+            res[k] = _slice({**v, "pred": out["pred"]}, idx)
+            res[k].pop("pred")
+        elif torch.is_tensor(v) and v.ndim and len(v) == n:
+            res[k] = v[torch.as_tensor(idx)]
+        elif isinstance(v, np.ndarray) and v.ndim and len(v) == n:
+            res[k] = v[idx]
+        else:
+            res[k] = v
+    return res
+
+
+def _label_metrics(y_true, pred) -> dict:
+    """Precision (attack class), label accuracy and class mix of a set of pseudo-labels (logging)."""
+    y_true, pred = np.asarray(y_true).astype(int), np.asarray(pred).astype(int)
+    if len(pred) == 0:
+        return {"n": 0, "precision": None, "acc": None, "frac_attack": None}
+    tp, fp = int(((pred == 1) & (y_true == 1)).sum()), int(((pred == 1) & (y_true == 0)).sum())
+    return {"n": int(len(pred)), "precision": tp / (tp + fp) if tp + fp else None,
+            "acc": float((pred == y_true).mean()), "frac_attack": float(pred.mean())}
+
+
+def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
+    """C4 (SPEC §4.4): score batch + quarantine queue, route, update pool and queues.
+
+    Pool = X0 (true labels) ∪ accepted (x, ŷ). Ground truth (yb, q_y) is used only for logging,
+    except for the explicitly labelled --review_budget arm.
+    """
+    nb = len(xb)
+    nq = 0 if st.q_x is None else len(st.q_x)
+    x_all = xb if nq == 0 else torch.cat((xb.to(device), st.q_x))
+    out_all, head_log = _predict(cfg, st, x_all)
+    tri = triage(out_all["conf"], out_all["ev"]["n"], out_all["ev"]["d_ED"],
+                 out_all["ev"]["branch_conflict"], out_all["pred"].numpy(), drift=0.0,
+                 p=TriageParams(conf_hi_a=cfg.conf_hi_a, tau_acc=cfg.tau_acc, q_max=cfg.q_max))
+    tier, pred_all = tri["tier"], out_all["pred"].numpy()
+    b_idx, q_idx = np.arange(nb), np.arange(nb, nb + nq)
+    tb, tq = tier[b_idx], tier[q_idx]
+    yb_np = yb.numpy().astype(int)
+
+    # --- Accept: batch items + promoted quarantine items join the pool with ŷ
+    acc_b = b_idx[tb == ACCEPT]
+    acc_q = q_idx[tq == ACCEPT]
+    acc = np.concatenate([acc_b, acc_q])
+    x_add = [x_all[torch.as_tensor(acc)]] if len(acc) else []
+    y_add = [torch.as_tensor(pred_all[acc], dtype=torch.long)] if len(acc) else []
+
+    # --- optional analyst budget (OFF by default; separate, clearly labelled arm)
+    rev_b = b_idx[tb == REVIEW]
+    n_budget = 0
+    if cfg.review_budget > 0 and len(rev_b):
+        n_budget = min(len(rev_b), int(np.ceil(cfg.review_budget * nb)))
+        top = rev_b[np.argsort(-tri["risk"][rev_b], kind="stable")[:n_budget]]
+        x_add.append(x_all[torch.as_tensor(top)])
+        y_add.append(torch.as_tensor(yb_np[top], dtype=torch.long))   # analyst label = ground truth
+    if x_add:
+        st.x_pool = torch.cat([st.x_pool.to(device)] + [x.to(device) for x in x_add])
+        st.y_pool = torch.cat([st.y_pool] + [y.to(device) for y in y_add])
+    st.y_det = st.y_pool       # no RandomFlip with triage: training labels = detection labels
+
+    # --- Quarantine: re-scored next round; dropped after q_max re-scores
+    keep_old = q_idx[tq != ACCEPT] - nb
+    counts_old = (st.q_count[keep_old] + 1) if nq else np.zeros(0, int)
+    alive = counts_old < cfg.q_max
+    n_dropped = int((~alive).sum())
+    new_q = b_idx[tb == QUARANTINE]
+    if nq:
+        old_x, old_y = st.q_x[torch.as_tensor(keep_old[alive])], st.q_y[keep_old[alive]]
+    else:
+        old_x, old_y = x_all[:0], np.zeros(0, int)
+    st.q_x = torch.cat((old_x.to(device), x_all[torch.as_tensor(new_q)].to(device))) if len(new_q) else old_x.to(device)
+    st.q_y = np.concatenate([old_y, yb_np[new_q]])
+    st.q_count = np.concatenate([counts_old[alive], np.zeros(len(new_q), int)])
+
+    # --- Review queue (never trained on unless --review_budget > 0)
+    st.review_risk.append(tri["risk"][rev_b])
+    st.review_y.append(yb_np[rev_b])
+    st.review_pred.append(pred_all[rev_b])
+
+    out_b = _slice(out_all, b_idx)
+    tlog = {
+        "tier_frac": {name: float((tb == k).mean()) for k, name in enumerate(("accept", "quarantine", "review"))},
+        "accept": _label_metrics(yb_np[acc_b], pred_all[acc_b]),
+        "accept_precision": _label_metrics(yb_np[acc_b], pred_all[acc_b])["precision"],
+        "quarantine_in": int(len(new_q)), "quarantine_rescored": nq,
+        "quarantine_promoted": int(len(acc_q)), "quarantine_dropped": n_dropped,
+        "quarantine_size": int(len(st.q_count)),
+        "review_in": int(len(rev_b)), "review_queue_size": int(sum(len(r) for r in st.review_risk)),
+        "review_err": float((pred_all[rev_b] != yb_np[rev_b]).mean()) if len(rev_b) else None,
+        "quarantine_err": float((pred_all[new_q] != yb_np[new_q]).mean()) if len(new_q) else None,
+        "review_budget_labelled": n_budget,
+        "accept_mean_strength": float(tri["accept"][b_idx].mean()),
+    }
+    return out_b, head_log, tlog
 
 
 def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
@@ -226,38 +335,49 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
             xb, yb = x_left[:m].clone(), y_left[:m].clone()
             x_left, y_left = x_left[m:], y_left[m:]
 
-        # anchors recomputed with the current model, from X0 normals only (G2)
-        out, head_log = _predict(cfg, st, xb)
-        pred = out["pred"]                                   # torch int32 (cpu)
-        st.round_preds.append(pred.clone())
+        if cfg.triage:
+            out, head_log, tlog = _triage_round(cfg, st, xb, yb, device)
+            pred = out["pred"]
+            num_zero = 0                                     # RandomFlip removed with triage (§4.4)
+        else:
+            tlog = {"tier_frac": None, "accept_precision": None}
+            # anchors recomputed with the current model, from X0 normals only (G2)
+            out, head_log = _predict(cfg, st, xb)
+            pred = out["pred"]                               # torch int32 (cpu)
 
-        predicted_labels = torch.as_tensor(pred, device=device, dtype=torch.long)
-        st.y_det = torch.cat((st.y_det, predicted_labels))
+            predicted_labels = torch.as_tensor(pred, device=device, dtype=torch.long)
+            st.y_det = torch.cat((st.y_det, predicted_labels))
+
+            # RandomFlip (G5); always draws from the global RNG exactly like the original
+            train_lbl = pred.clone()
+            num_zero = int(cfg.flip_percent * train_lbl.shape[0])
+            zero_indices = np.random.choice(train_lbl.shape[0], num_zero, replace=False)
+            train_lbl[zero_indices] = 1 - train_lbl[zero_indices]
+
+            st.x_pool = torch.cat((st.x_pool.to(device), xb.to(device)))
+            st.y_pool = torch.cat((st.y_pool.clone(), torch.as_tensor(train_lbl, device=device, dtype=torch.long)))
+        st.round_preds.append(pred.clone())
         pl = pseudo_label_metrics(yb, pred)                  # logging only; measured before flipping
         sig = _signal_log(out, yb)
         if "conf" in out:
             st.stream_conf.append(out["conf"])
             st.stream_correct.append(pred.numpy() == yb.numpy())
 
-        # RandomFlip (G5); always draws from the global RNG exactly like the original
-        train_lbl = pred.clone()
-        num_zero = int(cfg.flip_percent * train_lbl.shape[0])
-        zero_indices = np.random.choice(train_lbl.shape[0], num_zero, replace=False)
-        train_lbl[zero_indices] = 1 - train_lbl[zero_indices]
-
-        st.x_pool = torch.cat((st.x_pool.to(device), xb.to(device)))
-        st.y_pool = torch.cat((st.y_pool.clone(), torch.as_tensor(train_lbl, device=device, dtype=torch.long)))
-
         loader = DataLoader(dataset=TensorDataset(st.x_pool, st.y_pool), batch_size=BS, shuffle=True)
         _train(model, optimizer, criterion, loader, cfg.epoch_1, device, vlog)
 
         rec = {"t": t, "n_stream": int(len(xb)), **pl, "flip_n": num_zero,
-               "tier_frac": None, "accept_precision": None, "T": None, **head_log, **sig,
+               **tlog, "T": None, **head_log, **sig,
                "D_t": None, "psi_frozen": None, "pool_size": int(len(st.x_pool)),
                "sec": time.time() - t_round}
         st.rounds.append(rec)
+        tmsg = ""
+        if cfg.triage:
+            tf, ap = tlog["tier_frac"], tlog["accept_precision"]
+            tmsg = (f" A/Q/R={tf['accept']:.2f}/{tf['quarantine']:.2f}/{tf['review']:.2f}"
+                    f" acc_prec={ap if ap is None else round(ap, 4)} acc_acc={tlog['accept']['acc']}")
         log(f"[seed {seed}] round {t}: n={rec['n_stream']} pl_prec={pl['pl_precision']:.4f} "
-            f"pl_fpr={pl['pl_fpr']:.4f} pool={rec['pool_size']} {rec['sec']:.1f}s")
+            f"pl_fpr={pl['pl_fpr']:.4f}{tmsg} pool={rec['pool_size']} {rec['sec']:.1f}s")
         t += 1
     return st
 
