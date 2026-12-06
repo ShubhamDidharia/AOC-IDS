@@ -11,4 +11,4 @@ ARMS=${ARMS:-A0}
 for arm in $ARMS; do
   $PY run.py --preset "$arm" --dataset nsl --seeds "$SEEDS" --stream_limit "$LIMIT"
 done
-$PY scripts/aggregate.py --smoke "_smoke$LIMIT" --out results/tables/dev.md
+$PY scripts/aggregate.py --smoke "_smoke$LIMIT" --out results/tables/dev.md --plots results/plots/dev

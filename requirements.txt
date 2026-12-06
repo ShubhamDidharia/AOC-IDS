@@ -4,3 +4,6 @@ pandas>=2.2,<3
 scikit-learn>=1.4,<2
 scipy>=1.12,<2
 torch>=2.5,<3
+lightgbm>=4.0,<5     # Phase 6 (C7 surrogate + TreeSHAP via pred_contrib)
+matplotlib>=3.7,<4   # scripts/aggregate.py plots
+pytest>=8

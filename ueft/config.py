@@ -49,6 +49,7 @@ class Config:
     use_ckpt: bool = True
     out: str = "results"
     verbose: bool = False
+    skip_existing: bool = False     # run.py: skip seeds whose result JSON exists (resume long batches)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -135,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no_ckpt", dest="use_ckpt", action="store_const", const=False, default=None)
     p.add_argument("--out", type=str, default=None)
     p.add_argument("--verbose", action="store_const", const=True, default=None)
+    p.add_argument("--skip_existing", action="store_const", const=True, default=None)
     return p
 
 

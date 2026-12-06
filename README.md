@@ -25,6 +25,33 @@ Here is an example of how to start training:
 python online_training.py --dataset unsw --epochs 800 --epoch_1 1 --flip_percent 0.05 --sample_interval 2784
 ```
 
+## UEFT-IDS: trust-gated online adaptation (this fork)
+Everything is run from `run.py`; `SPEC.md` is the design and `results/PROGRESS.md` the phase log.
+`online_training.py` and `utils.py` are the untouched originals (regression reference).
+
+One command per arm (NSL; for UNSW add `--dataset unsw --epochs 800 --flip_percent 0.05 --sample_interval 2784`):
+```bash
+python run.py --preset A0 --dataset nsl   # AOC-IDS reproduced (legacy head, RandomFlip on)
+python run.py --preset A1 --dataset nsl   # + posterior decision head (K = 1 after the Phase 1 fallback)
+python run.py --preset A2 --dataset nsl   # gate only, single centroid (same flags as A3 after the fallback)
+python run.py --preset A3 --dataset nsl   # core method: evidence + calibration + fuzzy triage, flip off
+python run.py --preset A4 --dataset nsl   # + drift monitor (PSI) + anchor tracking
+python run.py --preset A5 --dataset nsl   # full UEFT-IDS: + bounded training reservoir
+python run.py --preset A6 --dataset nsl   # stretch: + XAI agreement in the gate
+```
+Useful flags: `--seeds 5009-5013`, `--shift {benign_holdout,family_holdout}`, `--review_budget 0.10`
+(analyst arm, uses stream labels), `--xai explain`, `--stream_limit N` (reduced dev run), `--skip_existing`.
+Each run writes `results/{arm}_{dataset}_{seed}[_{shift}][_{tag}].json` (config, per-round log, final test metrics).
+
+Full experiment (Phase 7) and tables/plots:
+```bash
+pytest -q                                 # CPU, < 2 min
+bash scripts/run_arms.sh                  # all arms x {nsl, unsw} x 5 seeds + shift streams + analyst arm + flip sweep
+python scripts/aggregate.py --plots results/plots   # -> results/tables/main.md, results/plots/plot1-6
+```
+`STAGES="arms shift"` etc. selects parts of `run_arms.sh`; finished runs are skipped, so it can be resumed.
+Local reduced runs: `ARMS="A0 A3" bash scripts/run_dev.sh` (NSL, 3 seeds, 20k stream rows) — dev proxies only.
+
 ## Citation
 If you find this code useful in your research, please cite:
 ```bibtex

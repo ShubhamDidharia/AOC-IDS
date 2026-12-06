@@ -213,3 +213,50 @@
 - **Reading:** A_XAI is informative. It is consistently lower on wrong pseudo-labels than on right ones (≈ 0.15 vs 0.24). But the samples it reroutes, about 75 per round and taken out of Accept, are a small share of each batch, and Accept was already about 99 % precise. So there is almost nothing left for this signal to clean.
 - **Fallback applied (SPEC §6 Phase 6):** XAI is kept as **analyst-queue explanations only** (`--xai explain` on the core/full arms). A6 (`xai gate`) stays as the reported ablation arm.
 - **Open issues for Phase 7 / Kaggle:** XAI adds about 2 s per round on CPU; it is not run on UNSW yet; confirm A6 ≈ A5 on the full 5-seed runs.
+
+## Phase 7 — pipeline READY; final runs pending on Kaggle  (2026-12-06)
+- **Scope locally (user decision: full runs on Kaggle):** build and test the final-run and aggregation pipeline on the dev results. The numbers in `results/tables/main.md` and the Done-when verdicts come only from the Kaggle full runs.
+- **`scripts/run_arms.sh`** — stages (`STAGES=`):
+  - `repro`: A0 NSL; A0 UNSW at e800 and e300.
+  - `arms`: A0 A1 A3 A4 A5 A6 × {nsl, unsw} × 5009–5013.
+  - `shift`: S1 for NSL and UNSW, S2 for NSL; arms A0 A3 A4 A5.
+  - `analyst`: A4 + rb0.10 on S1; uses labels.
+  - `sweep`: A0 flip sweep.
+  - `aggregate`.
+  - Env: `SEEDS`, `CUDA`, `UNSW_EPOCHS` (default 800), `ARMS`, `SHIFT_ARMS`. A2 is left out by default because its flags equal A3's after the K = 1 fallback.
+  - New `run.py --skip_existing` makes the script resumable after a Kaggle timeout.
+- **`scripts/aggregate.py`** writes `--out`, a markdown file with seven sections:
+  1. Test metrics, mean ± SD (acc, prec, rec, F1, FPR, TNR, FPR@95TPR, AUROC, ECE, seconds).
+  2. Per-family recall for NSL.
+  3. Stream table: PL precision in round 1 and the last round, with slope; Accept precision mean, min and slope; accept rate; last/first seconds.
+  4. Paired comparisons (A1/A2/A3/A5 vs A0, A4 vs A3, A5 vs A4, A6 vs A5): Δ ± SD, Cohen's d_z, Wilcoxon p.
+  5. §9 success-criteria check, PASS/FAIL per row.
+  6. Shift streams: stream measure after injection plus the test measure.
+  7. Other tagged runs: repro epochs, flip sweep, deviations.
+  - `--plots DIR` writes the §8 plots 1–6 (single y-axis panels; palette from the dataviz reference).
+  - `--smoke`/`--filter` select subsets.
+- **Logging addition (no effect on predictions):** `final.reliability` holds the 15 test-set bins behind the ECE, used by plot 4.
+  - Re-ran the A0 and A3 dev runs to add these bins. The confusion counts are identical to the earlier runs on all 6 runs (determinism check).
+- **Other files:**
+  - `README.md` gains a UEFT-IDS section with one command per arm (§12).
+  - `results/REPRO.md` is rewritten: stages, the G9 procedure, frozen hyperparameters, deviations, and hardware fields for Kaggle.
+  - `requirements.txt` adds lightgbm, matplotlib and pytest.
+- **Tests:** `pytest -q` → 36 passed in 62 s.
+- **Dev aggregate** is in `results/tables/dev.md` and `results/plots/dev/` (NSL, 3 seeds, 20k stream). §9 check on dev:
+
+  | criterion | result |
+  |---|---|
+  | NSL test FPR ≤ 15 % (A3, A5) | FAIL: 21.65 / 22.16 |
+  | F1 ≥ paper − 0.5 | PASS: 90.48 / 90.41 |
+  | F1 drop vs A0 ≤ 1.0 | PASS |
+  | Accept-precision trend non-decreasing | PASS: ≈ 99.3 %, slope +0.02 pp/round |
+  | ECE < A0 | PASS: 8.8 vs 61.4 |
+  | A5 cost flat | PASS: 1.13 |
+
+  The S1 mode FPR is 100 % for every label-free arm.
+- **Open items for the Kaggle run:**
+  - Fill in REPRO.md: A0 reproduction, the G9 epoch choice, hardware and runtime.
+  - Re-run UNSW if 300 epochs wins.
+  - The §7.3 grid was not run (accept rate was always ≥ 40 %), so SPEC defaults are frozen. `scripts/grid.py` does not exist.
+  - Seen vs unseen recall stays a TODO(spec): no attack-name column.
+  - UNSW has never been run locally for A1–A6, so the first UNSW numbers will come from Kaggle.

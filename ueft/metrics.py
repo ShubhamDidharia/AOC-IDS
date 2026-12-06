@@ -55,6 +55,15 @@ def ece_confidence(conf, correct, n_bins: int = 15) -> float:
     return float(ece)
 
 
+def reliability_bins(conf, correct, n_bins: int = 15) -> list[dict]:
+    """The bins behind ece_confidence (logging only; reliability diagram, SPEC §8 plot 4)."""
+    conf, correct = _np(conf).astype(float), _np(correct).astype(float)
+    bins = np.minimum((conf * n_bins).astype(int), n_bins - 1)
+    return [{"lo": b / n_bins, "hi": (b + 1) / n_bins, "n": int((bins == b).sum()),
+             "conf": float(conf[bins == b].mean()), "acc": float(correct[bins == b].mean())}
+            for b in range(n_bins) if (bins == b).any()]
+
+
 def minmax(a):
     a = _np(a).astype(float)
     lo, hi = np.nanmin(a), np.nanmax(a)
@@ -83,6 +92,7 @@ def final_metrics(y, pred, score, conf, family=None) -> dict:
     out["auroc"] = float(roc_auc_score(y, s)) if len(np.unique(y)) == 2 else None
     out["fpr_at_95tpr"] = fpr_at_tpr(y, s) if len(np.unique(y)) == 2 else None
     out["ece"] = ece_confidence(conf, pred == y)
+    out["reliability"] = reliability_bins(conf, pred == y)
     if family is not None:
         fam = np.asarray(family)
         out["per_family_recall"] = {

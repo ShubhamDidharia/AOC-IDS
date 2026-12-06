@@ -55,6 +55,9 @@ def main(argv=None):
     device = torch.device(f"cuda:{cfg.cuda}" if torch.cuda.is_available() else "cpu")
     data = load_dataset(cfg.dataset, cfg.scaler)
     for seed in cfg.seeds:
+        if cfg.skip_existing and result_path(cfg, seed).exists():
+            print(f"[seed {seed}] exists, skipped: {result_path(cfg, seed)}")
+            continue
         run_one(cfg, data, seed, device)
 
 
