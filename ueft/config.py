@@ -35,6 +35,8 @@ class Config:
     drift: bool = False             # SPEC §4.5 C5 PSI monitor (needs triage)
     anchor_track: bool = False      # SPEC §4.5 C5 anchor reservoir (needs triage)
     psi_ref: str = "all_x0n"        # all_x0n = SPEC; pred_normal = DEVIATION (see ueft/drift.py)
+    buffer: str = "unbounded"       # SPEC §4.6 C6: unbounded | reservoir
+    buffer_mult: float = 3.0        # ✱ SPEC §4.6 N_max = buffer_mult · |X0| (grid §7.3)
     drift_scope: str = "pred_normal"  # pred_normal = SPEC; both = DEVIATION: + whole-batch channel (ueft/drift.py)
     scaler: str = "per_split"       # SPEC §2 G7
     shift: str = "none"             # SPEC §7.2: none | benign_holdout (S1) | family_holdout (S2, NSL)
@@ -68,7 +70,12 @@ PRESETS: dict[str, dict] = {
     "A4": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
                drift_scope="both"),
-    # TODO(spec): A5, A6 are added in Phases 5-6.
+    "A5": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+               triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
+               drift_scope="both", buffer="reservoir", buffer_mult=0.2),
+    # A5 buffer_mult = 0.2: DEVIATION (user decision 2026-12-06). The spec cap 3·|X0| only binds around
+    # round 50 of 51 on NSL, so per-round cost could not stay flat (results/PROGRESS.md, Phase 5).
+    # TODO(spec): A6 is added in Phase 6.
 }
 
 
@@ -115,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor_track", action="store_const", const=True, default=None)
     p.add_argument("--psi_ref", choices=["all_x0n", "pred_normal"], default=None)
     p.add_argument("--drift_scope", choices=["pred_normal", "both"], default=None)
+    p.add_argument("--buffer", choices=["unbounded", "reservoir"], default=None)
+    p.add_argument("--buffer_mult", type=float, default=None)
     p.add_argument("--arm", type=str, default=None)
     p.add_argument("--tag", type=str, default=None)
     p.add_argument("--stream_limit", type=int, default=None)
@@ -137,8 +146,8 @@ def parse_config(argv=None) -> Config:
         if v is None:
             continue
         setattr(cfg, k, _parse_seeds(v) if k == "seeds" else v)
-    if (cfg.drift or cfg.anchor_track) and not cfg.triage:
-        raise SystemExit("--drift/--anchor_track need --triage")
+    if (cfg.drift or cfg.anchor_track or cfg.buffer != "unbounded") and not cfg.triage:
+        raise SystemExit("--drift/--anchor_track/--buffer reservoir need --triage")
     if cfg.triage:
         if not (cfg.evidence and cfg.calibrate):
             raise SystemExit("--triage needs --evidence and --calibrate")

@@ -151,3 +151,22 @@
 
   - Reading: without labels nothing in C1–C5 can recover a benign mode the model calls attack; with ≈ 1,000 analyst labels (5 rounds × 200) the mode FPR drops from 100 % to ≈ 15 % and stays there, and overall test FPR falls 9 pp. Single seed — confirm on the Kaggle full runs.
 - **Decision (user, 2026-12-06):** record Phase 4 as FAILED on the label-free injected-mode FPR criterion (A4 vs A3: 100 % vs 100 %). Static-stream F1 and the D_t rise-and-fall criteria pass (with `--psi_ref pred_normal` and `--drift_scope both`). The `--review_budget` analyst arm is the documented positive result (S1, seed 5009, 60k rows: mode FPR 100 % → 17.7 %), reported separately because it uses labels. Phase 5 starts on the user's request.
+
+## Phase 5 — PASSED on dev runs with deviation: A5 cap = 0.2·|X0| (spec 3·|X0| cannot meet the timing criterion on NSL)  (2026-12-06)
+- **Started by user decision** although Phase 4 failed its label-free mode-FPR criterion.
+- **What changed:** `ueft/buffer.py` `StratifiedReservoir` (SPEC §4.6): pool = X0 (always kept, true labels) ∪ accepted reservoir capped at N_max = buffer_mult·|X0|; class quotas q_c = ⌊N_max·n_c/N⌋ from the predicted class counts of everything accepted; Algorithm R within each class; over-quota classes trimmed at random; own RNG (seed + 303). Before the cap binds every sample is kept in arrival order, so the pool equals the unbounded one. Flags `--buffer {unbounded,reservoir}`, `--buffer_mult` (default 3.0); preset **A5** = A4 + reservoir. Per-round JSON: `buffer_size`, `buffer_cap`, `buffer_evicted`, `buffer_frac_attack`, `sec`.
+- **Tests:** `pytest -q` → 31 passed in 97 s. New `test_buffer.py`: identical to unbounded before the cap; size ≤ cap; predicted class ratio kept within 0.03; kept items spread uniformly over the history; quotas rebalance after a class-mix change; X0 is always in the pool and never evicted.
+- **Dev runs (NSL, seeds 5009–5011, 20k stream):**
+  - A5 at the spec cap (3·|X0| ≈ 75.6k): the cap never binds on 20k rows → **identical** confusion counts to A4 on all 3 seeds.
+  - A5 with `--buffer_mult 0.2` (cap 5,039; binds from round 3; pool fixed at 30,231):
+
+    | seed | A4 F1 / FPR | A5 (mult 0.2) F1 / FPR | ΔF1 | ΔFPR | A5 sec, first → last round | A4 sec, first → last |
+    |---|---|---|---|---|---|---|
+    | 5009 | 90.98 / 20.38 | 90.82 / 21.07 | −0.16 | +0.69 pp | 3.3 → 3.7 (1.12×) | 5.3 → 5.9 (1.11×) |
+    | 5010 | 89.30 / 26.08 | 89.17 / 26.76 | −0.13 | +0.68 pp | 3.8 → 4.2 (1.11×) | 4.7 → 6.5 (1.38×) |
+    | 5011 | 91.13 / 19.02 | 91.23 / 18.64 | +0.10 | −0.38 pp | 3.7 → 4.4 (1.19×) | 3.4 → 5.0 (1.47×) |
+
+    Buffer predicted-attack share at the end: 0.51–0.55.
+- **Done-when (dev proxy, binding cap):** A5 within ±0.5 F1 and ±1 pp FPR of A4 → max |ΔF1| 0.16, max |ΔFPR| 0.69 pp → **PASS**. Last-round time ≤ 1.2× first → 1.12 / 1.11 / 1.19 → **PASS** (wall-clock on a shared CPU, noisy).
+- **Spec issue — timing criterion vs N_max = 3·|X0|:** on the full NSL stream about 1,500 samples are accepted per round, so the reservoir reaches 3·|X0| ≈ 75.6k only around round 50 of 51. The last-round pool (≈ 4·|X0| ≈ 100k) is then ≈ 4× the first-round pool (≈ 26.7k), and per-round cost scales with the pool, so "last ≤ 1.2× first" cannot hold at the spec cap; A5 ≈ A4 for almost the whole stream. The grid values {2, 3, 4} (§7.3) have the same problem. Flat cost needs N_max ≲ 0.3·|X0| on NSL. Not changed — needs a decision.
+- **Decision (user, 2026-12-06): A5 uses `buffer_mult = 0.2`** (DEVIATION; the flag default stays 3.0 = spec). Dev result files relabelled: the 0.2 runs are now the untagged A5 files, the spec-cap runs carry tag `m3` (each JSON's `config.buffer_mult` records what ran). §7.3 grid values for buffer_mult {2, 3, 4} do not bind on NSL either; if the grid is run, its buffer_mult axis needs values ≤ 0.3.

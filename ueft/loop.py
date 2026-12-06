@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from .backbone import AE, BS, LR, TEM, CRCLoss, setup_seed
 from .config import Config
 from .data import Dataset, build_shift, split_indices, split_labelled_stream
+from .buffer import StratifiedReservoir
 from .drift import AnchorReservoir, DriftMonitor
 from . import calibration as cal
 from .evidence import MahalanobisNovelty, evidence_vector
@@ -61,6 +62,7 @@ class OnlineState:
     v_x0n_pred_en: np.ndarray | None = None # ... of those the current model predicts as normal
     v_x0_en: np.ndarray | None = None       # all X0 embeddings (whole-batch drift channel)
     drift_all: DriftMonitor | None = None   # DEVIATION --drift_scope both
+    buffer: StratifiedReservoir | None = None  # C6 (SPEC §4.6)
 
 
 def _train(model, optimizer, criterion, loader, n_epochs, device, log=None):
@@ -265,7 +267,11 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
         top = rev_b[np.argsort(-tri["risk"][rev_b], kind="stable")[:n_budget]]
         x_add.append(x_all[torch.as_tensor(top)])
         y_add.append(torch.as_tensor(yb_np[top], dtype=torch.long))   # analyst label = ground truth
-    if x_add:
+    if x_add and st.buffer is not None:   # C6: pool = X0 (always) ∪ bounded stratified reservoir
+        st.buffer.add(torch.cat([x.to(device) for x in x_add]), torch.cat([y.to(device) for y in y_add]))
+        st.x_pool = torch.cat((st.x0, st.buffer.x))
+        st.y_pool = torch.cat((st.y0, st.buffer.y))
+    elif x_add:
         st.x_pool = torch.cat([st.x_pool.to(device)] + [x.to(device) for x in x_add])
         st.y_pool = torch.cat([st.y_pool] + [y.to(device) for y in y_add])
     st.y_det = st.y_pool       # no RandomFlip with triage: training labels = detection labels
@@ -314,6 +320,9 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
         "accept_mean_strength": float(tri["accept"][b_idx].mean()),
         **dlog,
         "anchor_added": n_anchor, "anchor_size": len(st.reservoir) if st.reservoir is not None else 0,
+        **({"buffer_size": len(st.buffer), "buffer_cap": st.buffer.cap, "buffer_evicted": st.buffer.evicted,
+            "buffer_frac_attack": float(st.buffer.y.float().mean()) if len(st.buffer) else None}
+           if st.buffer is not None else {}),
         "_tier": tb,
     }
     return out_b, head_log, tlog
@@ -368,6 +377,8 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         st.drift = DriftMonitor()
         if cfg.drift_scope == "both":
             st.drift_all = DriftMonitor()
+    if cfg.buffer == "reservoir":
+        st.buffer = StratifiedReservoir(cap=int(cfg.buffer_mult * len(st.x0)), seed=seed)   # SPEC §4.6
     if cfg.anchor_track:
         st.reservoir = AnchorReservoir(cap=int(0.5 * len(_x0_normal(st))))   # SPEC §4.5
     if cfg.head == "posterior":
