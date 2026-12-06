@@ -417,6 +417,8 @@ def make_plots(G, outdir: Path) -> list[str]:
 
 
 def main():
+    import warnings
+    warnings.filterwarnings("ignore", category=RuntimeWarning)       # nan-means over seeds/rounds with gaps
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default="results")
     ap.add_argument("--out", default="results/tables/main.md")

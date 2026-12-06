@@ -1,0 +1,195 @@
+"""Headline report: original AOC-IDS vs UEFT-IDS, ready to quote (results/tables/headline.md + CSVs).
+
+  python scripts/report.py                       # full runs
+  python scripts/report.py --smoke _smoke20000   # reduced dev runs
+
+Columns per dataset (test set, end of stream, mean ± SD over seeds):
+  AOC-IDS paper               numbers reported in the INFOCOM 2024 paper (acc, F1; FPR as estimated in SPEC §9)
+  AOC-IDS original code       the unmodified online_training.py, run in this environment (results/original/)
+  AOC-IDS reproduced (A0)     the same algorithm through run.py (bit-exact with the original on CPU, tests/)
+  UEFT-IDS core (A3)          + posterior head, evidence, calibration, fuzzy triage
+  UEFT-IDS full (A5)          + drift monitor, anchor tracking, bounded buffer
+  Δ A5 − A0, p                paired over seeds (pp), Wilcoxon signed-rank
+Also: per-seed table (original vs A0 vs A5), the UNSW epochs choice (G9) and the grid winner (§7.3).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from aggregate import load, rseries, wilcoxon_p  # noqa: E402
+
+PAPER = {"nsl": {"acc": 88.90, "f1": 90.81, "fpr": 20.7}, "unsw": {"acc": 89.19, "f1": 90.14, "fpr": 11.3}}
+ARMS = [("A0", "AOC-IDS reproduced (A0)"), ("A3", "UEFT-IDS core (A3)"), ("A5", "UEFT-IDS full (A5)")]
+# (key, label, source, lower_is_better)
+METRICS = [("acc", "Accuracy", "final", False), ("prec", "Precision", "final", False), ("rec", "Recall", "final", False),
+           ("f1", "F1", "final", False), ("fpr", "False-positive rate", "final", True),
+           ("tnr", "True-negative rate", "final", False), ("auroc", "AUROC", "final", False),
+           ("fpr_at_95tpr", "FPR at 95 % TPR", "final", True), ("ece", "ECE (calibration error)", "final", True),
+           ("pl_last", "Pseudo-label precision, last round", "stream", False),
+           ("accept_prec", "Accept-tier precision (labels trained on)", "stream", False),
+           ("sec_total", "Minutes per run", "final", True)]
+COUNT_METRICS = {"acc", "prec", "rec", "f1", "fpr", "tnr"}
+
+
+def value(run: dict, key: str):
+    f = run["final"]
+    if key == "pl_last":
+        v = rseries(run, "pl_precision")
+        return float(v[-1]) if len(v) else None
+    if key == "accept_prec":
+        v = rseries(run, "accept_precision")
+        return float(np.nanmean(v)) if np.isfinite(v).any() else None
+    if key == "sec_total":
+        return f["sec_total"] / 6000 if f.get("sec_total") is not None else None   # minutes; fmt() multiplies by 100
+    return f.get(key)
+
+
+def fmt(vals, nd=2) -> str:
+    v = np.array([x for x in vals if x is not None and np.isfinite(x)], float) * 100
+    if not len(v):
+        return "–"
+    return f"{v.mean():.{nd}f} ± {v.std(ddof=1):.{nd}f}" if len(v) > 1 else f"{v.mean():.{nd}f}"
+
+
+def load_original(results: Path) -> dict:
+    out = {}
+    for p in sorted((results / "original").glob("AOC_*.json")):
+        if p.name.endswith(".partial.json"):
+            continue
+        r = json.loads(p.read_text(encoding="utf-8"))
+        out[r["dataset"]] = {row["seed"]: row for row in r["seeds"]}
+    return out
+
+
+def headline(G: dict, orig: dict, ds: str, n_note: list) -> tuple[list[str], list[dict]]:
+    runs = {a: G.get((a, ds, "", "none"), []) for a, _ in ARMS}
+    if not any(runs.values()) and ds not in orig:
+        return [], []
+    for a, _ in ARMS:
+        n_note.append(f"{ds.upper()} {a}: n = {len(runs[a])}")
+    hdr = ["Metric (%, test set)", "AOC-IDS paper", "AOC-IDS original code"] + [lab for _, lab in ARMS] + \
+          ["Δ A5 − A0 (pp)", "p (Wilcoxon)"]
+    lines = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+    csv_rows = []
+    o = orig.get(ds, {})
+    for key, label, src, lower in METRICS:
+        paper = PAPER[ds].get(key)
+        pcell = "–" if paper is None else (f"≈ {paper:.1f}" if key == "fpr" else f"{paper:.2f}")
+        ocell = fmt([row[key] for row in o.values()]) if key in COUNT_METRICS and o else "–"
+        cells = [fmt([value(r, key) for r in runs[a]]) for a, _ in ARMS]
+        a0 = {r["seed"]: value(r, key) for r in runs["A0"]}
+        a5 = {r["seed"]: value(r, key) for r in runs["A5"]}
+        d = np.array([100 * (a5[s] - a0[s]) for s in sorted(set(a0) & set(a5))
+                      if a0[s] is not None and a5[s] is not None and np.isfinite(a0[s]) and np.isfinite(a5[s])])
+        dcell = f"{d.mean():+.2f}" + (" ✓" if len(d) and ((d.mean() < 0) == lower) and abs(d.mean()) > 0 else "") \
+            if len(d) else "–"
+        p = wilcoxon_p(d) if len(d) else np.nan
+        lines.append(f"| {label} | {pcell} | {ocell} | " + " | ".join(cells) + f" | {dcell} | "
+                     + (f"{p:.3f}" if np.isfinite(p) else "–") + " |")
+        csv_rows.append({"dataset": ds, "metric": label, "paper": paper, "original_code": ocell,
+                         **{lab: c for (_, lab), c in zip(ARMS, cells)}, "delta_A5_minus_A0_pp": dcell,
+                         "p_wilcoxon": None if not np.isfinite(p) else round(p, 4)})
+    return lines, csv_rows
+
+
+def per_seed(G: dict, orig: dict) -> tuple[list[str], list[dict]]:
+    hdr = ["dataset", "seed", "original: acc / F1 / FPR", "A0: acc / F1 / FPR", "original = A0 (counts)",
+           "A5: acc / F1 / FPR"]
+    lines = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+    rows = []
+    for ds in ("nsl", "unsw"):
+        a0 = {r["seed"]: r["final"] for r in G.get(("A0", ds, "", "none"), [])}
+        a5 = {r["seed"]: r["final"] for r in G.get(("A5", ds, "", "none"), [])}
+        o = orig.get(ds, {})
+        for s in sorted(set(a0) | set(a5) | set(o)):
+            def trip(f):
+                return f"{100 * f['acc']:.2f} / {100 * f['f1']:.2f} / {100 * f['fpr']:.2f}" if f else "–"
+            same = "–"
+            if s in o and s in a0:
+                same = "identical" if all(o[s][k] == a0[s][k] for k in ("tp", "fp", "tn", "fn")) else \
+                    f"differs (FP {o[s]['fp']} vs {a0[s]['fp']})"
+            lines.append(f"| {ds} | {s} | {trip(o.get(s))} | {trip(a0.get(s))} | {same} | {trip(a5.get(s))} |")
+            rows.append({"dataset": ds, "seed": s, **{f"{n}_{k}": (f or {}).get(k) for n, f in
+                                                       (("original", o.get(s)), ("A0", a0.get(s)), ("A5", a5.get(s)))
+                                                       for k in ("acc", "prec", "rec", "f1", "fpr", "tp", "fp", "tn", "fn")}})
+    return lines, rows
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--results", default="results")
+    ap.add_argument("--smoke", default="")
+    ap.add_argument("--out", default="results/tables/headline.md")
+    a = ap.parse_args(argv)
+    res = ROOT / a.results if not Path(a.results).is_absolute() else Path(a.results)
+    G = load(str(res), a.smoke)
+    orig = load_original(res)
+    kind = f"reduced dev runs ({a.smoke.strip('_')})" if a.smoke else "full runs"
+    md = [f"# Headline: original AOC-IDS vs UEFT-IDS — {kind}", "",
+          "Test set, evaluated once after the stream; mean ± SD over seeds; all values in % except minutes. "
+          "Paper FPR is the SPEC §9 estimate (the paper reports accuracy and F1). Δ is paired over seeds; "
+          "✓ marks a change in the better direction (no significance implied; n = 5 gives little power).", ""]
+    all_csv, notes = [], []
+    summ = []
+    for ds in ("nsl", "unsw"):
+        a0, a5 = G.get(("A0", ds, "", "none"), []), G.get(("A5", ds, "", "none"), [])
+        if not (a0 and a5):
+            continue
+        parts = []
+        for key, label in (("f1", "F1"), ("fpr", "FPR"), ("acc", "accuracy"), ("ece", "ECE")):
+            m0, m5 = (100 * np.mean([r["final"][key] for r in rr]) for rr in (a0, a5))
+            parts.append(f"{label} {m0:.2f} → {m5:.2f} ({m5 - m0:+.2f} pp)")
+        o = orig.get(ds)
+        ostr = (f"; unmodified original code: acc {100 * np.mean([r['acc'] for r in o.values()]):.2f}, "
+                f"F1 {100 * np.mean([r['f1'] for r in o.values()]):.2f}, FPR {100 * np.mean([r['fpr'] for r in o.values()]):.2f}"
+                if o else "")
+        summ.append(f"- **{ds.upper()}** (AOC-IDS A0 → UEFT-IDS A5, {min(len(a0), len(a5))} paired seed(s)): "
+                    + ", ".join(parts) + f". Paper: acc {PAPER[ds]['acc']:.2f}, F1 {PAPER[ds]['f1']:.2f}{ostr}.")
+    if summ:
+        md += ["**Summary**", ""] + summ + [""]
+    for ds in ("nsl", "unsw"):
+        lines, rows = headline(G, orig, ds, notes)
+        if lines:
+            md += [f"## {'NSL-KDD' if ds == 'nsl' else 'UNSW-NB15'}", ""] + lines + [""]
+            all_csv += rows
+    lines, seed_rows = per_seed(G, orig)
+    md += ["## Per seed: unmodified original code vs reproduction (A0) vs UEFT-IDS full (A5)", "",
+           "`identical` = same test confusion counts. Small differences on GPU can come from non-deterministic "
+           "CUDA kernels; on CPU the two are bit-exact (tests/test_regression.py).", ""] + lines + [""]
+    ep = res / "unsw_epochs.json"
+    if ep.exists():
+        e = json.loads(ep.read_text(encoding="utf-8"))
+        md += [f"**UNSW initial epochs (SPEC §2 G9):** {e['chosen']} — chosen as closest to the paper's A0 accuracy/F1: "
+               + "; ".join(f"{k} epochs: acc {v['acc']:.2f}, F1 {v['f1']:.2f}" for k, v in e["scores"].items()), ""]
+    gw = res / "grid" / "winner.json"
+    if gw.exists():
+        w = json.loads(gw.read_text(encoding="utf-8"))
+        md += [f"**Hyperparameters (§7.3 grid, stream ground truth only):** {w['chosen']}"
+               + ("" if w.get("from_grid") else " — no grid config reached A0's stream F1, SPEC defaults kept")
+               + f" ({w.get('n_configs')} configs, seeds {w.get('seeds')}, stream_limit {w.get('stream_limit') or 'full'}).", ""]
+    md += ["Runs per column: " + "; ".join(notes) + ".", "",
+           "Full ablation (A0–A6), paired tests, §9 criteria, shift streams and deviations: `results/tables/main.md`."]
+    out = ROOT / a.out if not Path(a.out).is_absolute() else Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(md) + "\n", encoding="utf-8")
+    for name, rows in (("headline.csv", all_csv), ("per_seed.csv", seed_rows)):
+        if rows:
+            with open(out.parent / name, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main()

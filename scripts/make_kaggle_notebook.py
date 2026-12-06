@@ -1,0 +1,281 @@
+"""Build kaggle/UEFT-IDS_kaggle.ipynb (the notebook that runs the final experiment on Kaggle).
+
+  python scripts/make_kaggle_notebook.py
+
+The notebook is thin: it gets the code, checks the GPU, resumes earlier sessions, calls scripts/kaggle_runner.py,
+then scripts/aggregate.py + scripts/report.py, and shows the results. Edit the cells here, not in the .ipynb.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "kaggle" / "UEFT-IDS_kaggle.ipynb"
+
+CELLS: list[tuple[str, str]] = []
+
+
+def md(s: str):
+    CELLS.append(("markdown", s.strip("\n")))
+
+
+def code(s: str):
+    CELLS.append(("code", s.strip("\n")))
+
+
+md(r"""
+# UEFT-IDS vs AOC-IDS — final runs on Kaggle
+
+This notebook runs the whole final experiment of the project (SPEC §6 Phase 7) and shows the results side by side:
+
+* **Original AOC-IDS:** the paper's numbers, the **unmodified** `online_training.py` run here, and our reproduction (arm **A0**).
+* **UEFT-IDS (modified):** core method **A3**, full method **A5**, and the ablation arms A1, A4, A6.
+
+**How to run it**
+1. **Code.** Either upload `kaggle/ueft_ids_code.zip` (made by `python scripts/make_kaggle_bundle.py`) as a Kaggle Dataset and add it with *Add Input*, or switch *Internet* on so that the notebook clones `GIT_URL` below.
+2. **Accelerator:** *Settings → Accelerator → GPU T4 x2*. Avoid P100: recent PyTorch builds on Kaggle no longer support it. If no GPU works, the notebook runs on CPU, which is slower but still works.
+3. **Run it in the background:** *Save Version → Save & Run All (Commit)*. A session may run for at most 12 h. The runner stops starting new work at `BUDGET_HOURS` and saves everything to the output.
+4. **If the summary says *NOT COMPLETE*:** open the notebook again, use *Add Input → Your Work → this notebook's output*, and *Save & Run All* again. Finished runs are found and skipped, so each session continues where the previous one stopped.
+5. **Results** are at the bottom: the headline table, the full tables, and the plots. Download everything as `ueft_results.zip` from the Output tab.
+
+Rough cost: 200–250 full runs. With 3 parallel workers that is about 1–2 sessions on a T4 (the per-run times of your own runs are printed as they finish). Phases are ordered by importance, so the headline numbers come first.
+""")
+
+md("## 1. Settings")
+code(r"""
+import os, sys, time, json, shutil, subprocess, glob
+NB_T0 = time.time()
+
+GIT_URL       = "https://github.com/ShubhamDidharia/AOC-IDS.git"   # used only if no uploaded code dataset is found
+GIT_BRANCH    = "main"
+SEEDS         = [5009, 5010, 5011, 5012, 5013]                      # reporting seeds (SPEC §7.4)
+PHASES        = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
+RUN_ORIGINAL  = {"nsl": True, "unsw": True}   # run the unmodified online_training.py (5 seeds each; UNSW is long)
+UNSW_EPOCHS   = "auto"     # "auto" = SPEC §2 G9: run A0 with 800 and 300 initial epochs, keep the one closer to the paper
+GRID_LIMIT    = 20_000     # stream rows per §7.3 grid run (0 = full stream, ~5x more grid time)
+INCLUDE_A2    = False      # A2 has the same flags as A3 after the Phase 1 K = 1 fallback (identical runs)
+SHIFT_ARMS    = ["A0", "A3", "A4", "A5"]
+N_PARALLEL    = max(1, min(3, (os.cpu_count() or 2) - 1))   # worker processes (Kaggle GPU sessions have 4 vCPUs)
+THREADS       = 1          # BLAS/OpenMP threads per worker
+BUDGET_HOURS  = 10.6       # from the start of this notebook: no new run starts if it would end after this
+HARD_STOP_H   = 11.3       # running jobs are killed here, leaving time to build the report before the 12 h limit
+RUN_TESTS     = True       # pytest -q (about 1-2 min) before the runs
+STREAM_LIMIT  = 0          # 0 = full streams (the real experiment). >0 only to test this notebook quickly.
+
+ON_KAGGLE = os.path.isdir("/kaggle/working")
+WORK = "/kaggle/working" if ON_KAGGLE else os.environ.get("UEFT_WORK", os.path.abspath("ueft_work"))
+if os.environ.get("UEFT_LOCAL_TEST"):        # used only to test this notebook off Kaggle
+    SEEDS, STREAM_LIMIT, GRID_LIMIT = [5009], 5568, 2000
+    RUN_ORIGINAL, RUN_TESTS, N_PARALLEL = {"nsl": False, "unsw": False}, False, 3
+    UNSW_EPOCH_OPTIONS = (2, 1)
+else:
+    UNSW_EPOCH_OPTIONS = (800, 300)
+REPO = os.path.join(WORK, "AOC-IDS")
+print("working dir:", WORK, "| Kaggle:", ON_KAGGLE)
+""")
+
+md("## 2. Get the code (uploaded dataset → else git clone)")
+code(r"""
+def find_uploaded_code():
+    if os.environ.get("UEFT_REPO"):
+        return os.environ["UEFT_REPO"]
+    found = [os.path.dirname(p) for p in glob.glob("/kaggle/input/**/run.py", recursive=True)
+             if os.path.exists(os.path.join(os.path.dirname(p), "ueft", "loop.py"))]
+    fresh = [r for r in found if not os.path.exists(os.path.join(r, "runner_state.json"))]
+    return (fresh or found or [None])[0]      # prefer the uploaded code dataset; else an earlier session's output
+
+IGNORE = shutil.ignore_patterns(".git", "ckpt", "__pycache__", ".pytest_cache", "results", "kaggle", "ueft_work")
+if os.path.exists(os.path.join(REPO, "run.py")):
+    print("code already in place:", REPO)
+else:
+    src = find_uploaded_code()
+    if src:
+        print("copying code from", src)
+        shutil.copytree(src, REPO, ignore=IGNORE, dirs_exist_ok=True)
+    else:
+        print("no uploaded code dataset found -> git clone", GIT_URL)
+        subprocess.run(["git", "clone", "--depth", "1", "-b", GIT_BRANCH, GIT_URL, REPO], check=True)
+os.makedirs(os.path.join(REPO, "results"), exist_ok=True)
+os.chdir(REPO)
+sys.path[:0] = [REPO, os.path.join(REPO, "scripts")]
+assert os.path.exists("NSL_pre_data/PKDDTrain+.csv") and os.path.exists("UNSW_pre_data/UNSWTrain.csv"), "data files missing"
+print("repo:", os.getcwd())
+print("commit:", subprocess.run(["git", "log", "-1", "--oneline"], capture_output=True, text=True).stdout.strip()
+      if os.path.isdir(".git") else "(uploaded bundle, no git history)")
+""")
+
+md("## 3. Environment and GPU check")
+code(r"""
+import importlib
+missing = [m for m in ("numpy", "pandas", "sklearn", "scipy", "lightgbm", "matplotlib", "pytest")
+           if importlib.util.find_spec(m) is None]
+if missing:
+    pipnames = {"sklearn": "scikit-learn"}
+    print("installing", missing)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q"] + [pipnames.get(m, m) for m in missing], check=True)
+
+import torch, numpy, sklearn, scipy, lightgbm
+print(f"python {sys.version.split()[0]} | torch {torch.__version__} | numpy {numpy.__version__} | "
+      f"sklearn {sklearn.__version__} | scipy {scipy.__version__} | lightgbm {lightgbm.__version__}")
+GPUS = []
+if torch.cuda.is_available():
+    for i in range(torch.cuda.device_count()):
+        try:
+            x = torch.randn(256, 256, device=f"cuda:{i}")
+            float((x @ x).sum())                       # fails here if this PyTorch build has no kernels for the GPU
+            GPUS.append(str(i))
+            print(f"GPU {i}: {torch.cuda.get_device_name(i)} OK")
+        except Exception as e:
+            print(f"GPU {i}: {torch.cuda.get_device_name(i)} NOT usable ({str(e).splitlines()[0]})")
+if not GPUS:
+    print("WARNING: no usable GPU -> running on CPU. On Kaggle choose Accelerator 'GPU T4 x2'.")
+print("CPUs:", os.cpu_count(), "| workers:", N_PARALLEL, "| GPUs used:", GPUS or "none")
+""")
+
+md("## 4. Resume: bring in results from an earlier session (if its output was added as input)")
+code(r"""
+def resume_from_inputs():
+    n = 0
+    for state in glob.glob("/kaggle/input/**/runner_state.json", recursive=True):
+        prev = os.path.dirname(state)
+        for sub in ("results", "ckpt"):
+            for f in glob.glob(os.path.join(prev, sub, "**", "*"), recursive=True):
+                if os.path.isfile(f):
+                    dst = os.path.join(REPO, os.path.relpath(f, prev))
+                    if not os.path.exists(dst):
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        shutil.copy2(f, dst)
+                        n += 1
+        print("resumed from", prev)
+    return n
+
+print("files copied from earlier sessions:", resume_from_inputs() if ON_KAGGLE else 0)
+print("result files present:", len(glob.glob("results/*.json")), "| checkpoints:", len(glob.glob("ckpt/*.pt")))
+""")
+
+md("## 5. Sanity tests (CPU, about 1–2 min)")
+code(r"""
+if RUN_TESTS:
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:warnings", "-p", "no:cacheprovider"],
+                       capture_output=True, text=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+    print(r.stdout[-3000:], r.stderr[-2000:])
+    print("TESTS PASSED" if r.returncode == 0 else "TESTS FAILED: read the output above before trusting the runs")
+""")
+
+md(r"""
+## 6. Run the experiment
+
+Phases (each run = one seed; finished runs are skipped):
+
+| phase | what |
+|---|---|
+| baseline | unmodified `online_training.py` (NSL, UNSW), A0 on NSL, A0 on UNSW at 800 and 300 initial epochs → G9 choice |
+| grid | §7.3 grid (A5, 27 configs, tuning seeds 101/102, **stream** ground truth only) → frozen hyperparameters for all later runs |
+| core | A3, A5 on both datasets (the headline numbers) |
+| ablation | A1, A4, A6 |
+| shift | S1 benign-mode holdout (NSL, UNSW) and S2 attack-family holdout (NSL) for A0, A3, A4, A5 |
+| analyst | A4 + analyst labels (review_budget 0.10) on S1. **Uses labels**, so it is reported separately |
+| deviations | the spec's setting next to each recorded deviation |
+| sweep | A0 RandomFlip sweep (NSL) |
+
+Progress is printed live: one line per run that starts or finishes, plus a heartbeat every 10 minutes. Logs: `results/logs_runner/`.
+""")
+code(r"""
+import kaggle_runner as kr
+S = kr.Settings(seeds=SEEDS, phases=PHASES, run_original=RUN_ORIGINAL, unsw_epochs=UNSW_EPOCHS,
+                unsw_epoch_options=UNSW_EPOCH_OPTIONS, grid_limit=GRID_LIMIT, include_a2=INCLUDE_A2,
+                shift_arms=tuple(SHIFT_ARMS), n_parallel=N_PARALLEL, threads=THREADS, gpus=GPUS,
+                budget_h=BUDGET_HOURS - (time.time() - NB_T0) / 3600,
+                hard_stop_h=HARD_STOP_H - (time.time() - NB_T0) / 3600, stream_limit=STREAM_LIMIT)
+STATS = kr.run_all(S)
+""")
+
+md("## 7. Build the tables and plots")
+code(r"""
+SMOKE = [f"--smoke", f"_smoke{STREAM_LIMIT}"] if STREAM_LIMIT else []
+for cmd in ([sys.executable, "scripts/aggregate.py", "--plots", "results/plots"] + SMOKE,
+            [sys.executable, "scripts/report.py"] + SMOKE):
+    r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PYTHONUTF8": "1"})
+    print(r.stdout[-1500:], r.stderr[-3000:])
+""")
+
+md(r"""
+## 8. Results: original AOC-IDS vs UEFT-IDS
+
+The table to quote. **AOC-IDS paper** = reported numbers. **AOC-IDS original code** = the unmodified script run in this session. **A0** = our reproduction of it. **A3 / A5** = UEFT-IDS core / full. Δ and p are paired over seeds.
+""")
+code(r"""
+from IPython.display import Markdown, Image, display, FileLink
+display(Markdown(open("results/tables/headline.md", encoding="utf-8").read()))
+""")
+
+md("## 9. Full tables: ablation A0–A6, paired tests, §9 success criteria, shift streams, deviations, grid")
+code(r"""
+display(Markdown(open("results/tables/main.md", encoding="utf-8").read()))
+if os.path.exists("results/tables/grid.md"):
+    display(Markdown(open("results/tables/grid.md", encoding="utf-8").read()))
+""")
+
+md("## 10. Plots (SPEC §8)")
+code(r"""
+captions = {
+    "plot1_pl_precision.png": "1. Pseudo-label precision per round. Solid = all predictions, dashed = Accept tier (what UEFT-IDS trains on).",
+    "plot2_fpr_by_arm.png": "2. Test false-positive rate by arm (mean ± SD), with the paper's FPR and the SPEC target.",
+    "plot3_abstention_vs_fpr.png": "3. Abstention (Quarantine + Review) vs FPR reduction relative to A0, per seed.",
+    "plot4_reliability.png": "4. Reliability diagram, A0 vs A3 (test set).",
+    "plot5_s1_mode_fpr_drift.png": "5. S1: FPR on the injected benign mode per round, and the drift signals.",
+    "plot6_seconds_per_round.png": "6. Seconds per round: A4 (unbounded pool) vs A5 (bounded reservoir).",
+}
+for f, cap in captions.items():
+    p = os.path.join("results/plots", f)
+    if os.path.exists(p):
+        display(Markdown(f"**{cap}**"))
+        display(Image(filename=p))
+    else:
+        print("missing (not enough runs yet):", f)
+""")
+
+md("## 11. Run status and download")
+code(r"""
+st = json.load(open("runner_state.json", encoding="utf-8"))
+print(f"this session: {len(st['done'])} runs done, {st['skipped']} already there, {len(st['failed'])} failed, "
+      f"{len(st['deferred'])} deferred, {len(st['killed'])} killed")
+print("measured minutes per full-stream run:", {k: round(v / 60, 1) for k, v in st.get("sec_per_full_run", {}).items()})
+if st["failed"]:
+    print("FAILED (see results/logs_runner/<name>.log):", st["failed"])
+if st["deferred"] or st["killed"] or st["failed"]:
+    print("\nNOT COMPLETE -> start a new session with this notebook's output added as input (finished runs are kept;"
+          " failed ones are tried again). Read the failed logs first.")
+else:
+    print("\nCOMPLETE: every requested run has a result file.")
+shutil.copy2("runner_state.json", os.path.join(REPO, "results", "runner_state.json"))
+archive = shutil.make_archive(os.path.join(WORK, "ueft_results"), "zip", REPO, "results")
+print("results archive:", archive, f"({os.path.getsize(archive) / 1e6:.1f} MB)")
+display(FileLink(os.path.relpath(archive, os.getcwd())))
+""")
+
+
+def build() -> dict:
+    cells = []
+    for i, (kind, src) in enumerate(CELLS):
+        lines = src.splitlines(keepends=True)
+        c = {"cell_type": kind, "id": f"cell-{i:02d}", "metadata": {}, "source": lines}
+        if kind == "code":
+            c.update({"execution_count": None, "outputs": []})
+        cells.append(c)
+    return {"cells": cells, "nbformat": 4, "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                         "language_info": {"name": "python"},
+                         "kaggle": {"accelerator": "nvidiaTeslaT4", "isInternetEnabled": True,
+                                    "isGpuEnabled": True, "language": "python", "sourceType": "notebook"}}}
+
+
+def main():
+    OUT.parent.mkdir(exist_ok=True)
+    OUT.write_text(json.dumps(build(), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"wrote {OUT} ({len(CELLS)} cells)")
+
+
+if __name__ == "__main__":
+    main()

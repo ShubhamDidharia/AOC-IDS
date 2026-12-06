@@ -1,0 +1,480 @@
+"""Job runner for the final experiment (Kaggle notebook or local): phases, parallel workers, time budget, resume.
+
+Each job is one `run.py` invocation for ONE seed (or one run of the unmodified `online_training.py`), so work is
+saved run by run and a later session resumes where this one stopped (finished result files are skipped).
+
+Phases, in order (any subset):
+  baseline    unmodified AOC-IDS script (online_training.py, NSL and UNSW, all 5 seeds in one process each),
+              A0 NSL, A0 UNSW at every candidate initial-epoch setting (SPEC §2 G9) → choose UNSW epochs
+  grid        §7.3 grid (scripts/grid.py configs) on tuning seeds 101/102 → winner flags for every later run
+  core        A3, A5 (both datasets)
+  ablation    A1, A4, A6 (+ A2 if asked: its flags equal A3's after the K = 1 fallback)
+  shift       S1 benign_holdout (NSL, UNSW), S2 family_holdout (NSL)
+  analyst     A4 + review_budget 0.10 on S1 (USES stream labels, reported separately)
+  deviations  spec setting next to each recorded deviation
+  sweep       A0 flip_percent sweep (NSL)
+
+Parallelism: N workers, each a subprocess with its own GPU (round-robin over usable GPUs) and few BLAS threads.
+Two jobs that would train the same initial checkpoint (same dataset, seed, epochs, shift) never start together.
+Time budget: no job is started if it is not expected to finish before `budget_h`; at `hard_stop_h` running jobs
+are killed (their results are simply missing and are redone next session).
+
+The UNSW epochs choice (G9) uses TEST accuracy/F1 versus the paper — it is a reproduction choice for the baseline
+that the spec prescribes, not tuning of the method (the method's hyperparameters come from the grid, stream only).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+PAPER = {"nsl": {"acc": 88.90, "f1": 90.81}, "unsw": {"acc": 89.19, "f1": 90.14}}
+UNSW_FLAGS = ["--flip_percent", "0.05", "--sample_interval", "2784"]          # README command (G9)
+FULL_STREAM = {"nsl": 100_779, "unsw": 140_273}                               # rows in the unlabelled stream
+EST_SEC = {"nsl": 600.0, "unsw": 1200.0}        # first guess, seconds per full-stream run (refined as runs finish)
+ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
+STATE_FILE = "runner_state.json"
+
+
+@dataclass
+class Settings:
+    seeds: list = field(default_factory=lambda: [5009, 5010, 5011, 5012, 5013])
+    phases: list = field(default_factory=lambda: list(ALL_PHASES))
+    run_original: dict = field(default_factory=lambda: {"nsl": True, "unsw": True})
+    unsw_epochs: object = "auto"            # "auto" (G9 choice) or an int
+    unsw_epoch_options: tuple = (800, 300)
+    grid_limit: int = 20_000                # stream rows per grid run (0 = full stream)
+    grid_seeds: tuple = (101, 102)
+    include_a2: bool = False
+    shift_arms: tuple = ("A0", "A3", "A4", "A5")
+    n_parallel: int = 3
+    threads: int = 1
+    gpus: list = field(default_factory=list)    # usable GPU indices as strings; [] = CPU
+    budget_h: float = 10.5
+    hard_stop_h: float = 11.25
+    stream_limit: int = 0                   # >0 only for quick tests of the pipeline itself
+    out: str = "results"
+
+
+@dataclass
+class Job:
+    name: str
+    phase: str
+    cmd: list
+    out: Path
+    ds: str
+    frac: float = 1.0
+    key: tuple | None = None
+    blocking: bool = True
+    kind: str = "run"
+    post: object = None          # callable(job, log_path) -> bool
+    attempts: int = 0
+
+
+# ---------------------------------------------------------------------------------------------- job builders
+def _abs(p) -> Path:
+    p = Path(p)
+    return p if p.is_absolute() else ROOT / p
+
+
+def run_job(S: Settings, st: dict, phase: str, arm: str, ds: str, seed: int, *, tag: str = "", shift: str = "none",
+            extra: tuple = (), limit: int | None = None, out: str | None = None, epochs: int | None = None,
+            use_grid: bool = True) -> Job:
+    from run import result_path
+    from ueft.config import parse_config
+
+    limit = S.stream_limit if limit is None else limit
+    args = ["--preset", arm, "--dataset", ds, "--seeds", str(seed)]
+    if ds == "unsw":
+        args += ["--epochs", str(epochs or st["unsw_epochs"]), *UNSW_FLAGS]
+    if shift != "none":
+        args += ["--shift", shift]
+    if tag:
+        args += ["--tag", tag]
+    if limit:
+        args += ["--stream_limit", str(limit)]
+    args += ["--out", str(_abs(out or S.out))]
+    if use_grid:
+        args += list(st.get("grid_flags", []))
+    args += list(extra)                                 # after the grid flags: explicit settings win
+    cfg = parse_config(args)
+    frac = min(1.0, limit / FULL_STREAM[ds]) if limit else 1.0
+    name = result_path(cfg, seed).stem
+    return Job(name=name, phase=phase, ds=ds, frac=frac, key=(ds, seed, cfg.epochs, shift),
+               cmd=[sys.executable, "-u", "run.py", *args, "--cuda", "0", "--skip_existing"],
+               out=_abs(result_path(cfg, seed)))
+
+
+def original_job(S: Settings, ds: str) -> Job:
+    cmd = [sys.executable, "-u", "online_training.py", "--dataset", ds, "--cuda", "0"]
+    if ds == "unsw":
+        cmd += ["--epochs", "800", "--epoch_1", "1", *UNSW_FLAGS]                # README command
+    return Job(name=f"original_{ds}", phase="baseline", ds=ds, frac=5.0, blocking=False, kind="original",
+               cmd=cmd, out=_abs(S.out) / "original" / f"AOC_{ds}.json", post=_post_original)
+
+
+_CM = re.compile(r"Confusion matrix\s*\[\[\s*(\d+)\s+(\d+)\s*\]\s*\[\s*(\d+)\s+(\d+)\s*\]\]")
+
+
+def parse_original_log(text: str, first_seed: int = 5009) -> list[dict]:
+    """Final test confusion matrices printed by utils.score_detail(if_print=True), one per seed, in seed order."""
+    from ueft.metrics import from_counts
+    rows = []
+    for i, m in enumerate(_CM.finditer(text)):
+        tn, fp, fn, tp = map(int, m.groups())
+        rows.append({"seed": first_seed + i, "tp": tp, "fp": fp, "tn": tn, "fn": fn, **from_counts(tp, fp, tn, fn)})
+    return rows
+
+
+def _post_original(job: Job, log: Path) -> bool:
+    rows = parse_original_log(log.read_text(encoding="utf-8", errors="replace"))
+    job.out.parent.mkdir(parents=True, exist_ok=True)
+    out = job.out if len(rows) == 5 else job.out.with_suffix(".partial.json")   # partial: redo next session
+    out.write_text(json.dumps({"dataset": job.ds, "script": "online_training.py (unmodified)",
+                                   "cmd": " ".join(job.cmd[1:]), "seeds": rows}, indent=1), encoding="utf-8")
+    return len(rows) == 5
+
+
+def build_phase(name: str, S: Settings, st: dict) -> list[Job]:
+    J = []
+    if name == "baseline":
+        if S.stream_limit == 0:
+            J += [original_job(S, ds) for ds in ("nsl", "unsw") if S.run_original.get(ds)]
+        opts = S.unsw_epoch_options if S.unsw_epochs == "auto" else (int(S.unsw_epochs),)
+        for seed in S.seeds:
+            J.append(run_job(S, st, name, "A0", "nsl", seed))
+            for e in opts:
+                J.append(run_job(S, st, name, "A0", "unsw", seed, tag=f"e{e}", epochs=e))
+    elif name == "grid":
+        from grid import BUFFER_MULT, CONF_HI_A, DEFAULT, TAU_ACC, tag_of
+        import itertools
+        for seed in S.grid_seeds:
+            J.append(run_job(S, st, name, "A0", "nsl", seed, limit=S.grid_limit, out=f"{S.out}/grid", use_grid=False))
+        for v in itertools.product(TAU_ACC, CONF_HI_A, BUFFER_MULT):
+            c = dict(zip(DEFAULT, v))
+            for seed in S.grid_seeds:
+                J.append(run_job(S, st, name, "A5", "nsl", seed, limit=S.grid_limit, out=f"{S.out}/grid",
+                                 tag=tag_of(c), use_grid=False,
+                                 extra=("--tau_acc", str(c["tau_acc"]), "--conf_hi_a", str(c["conf_hi_a"]),
+                                        "--buffer_mult", str(c["buffer_mult"]))))
+    elif name in ("core", "ablation"):
+        arms = ["A3", "A5"] if name == "core" else (["A2"] if S.include_a2 else []) + ["A1", "A4", "A6"]
+        for seed in S.seeds:
+            for ds in ("nsl", "unsw"):
+                J += [run_job(S, st, name, arm, ds, seed) for arm in arms]
+    elif name == "shift":
+        for seed in S.seeds:
+            for arm in S.shift_arms:
+                J.append(run_job(S, st, name, arm, "nsl", seed, shift="benign_holdout"))
+                J.append(run_job(S, st, name, arm, "unsw", seed, shift="benign_holdout"))
+                J.append(run_job(S, st, name, arm, "nsl", seed, shift="family_holdout"))
+    elif name == "analyst":
+        for seed in S.seeds:
+            for ds in ("nsl", "unsw"):
+                J.append(run_job(S, st, name, "A4", ds, seed, shift="benign_holdout", tag="rb0.10",
+                                 extra=("--review_budget", "0.10")))
+    elif name == "deviations":
+        for seed in S.seeds:
+            J.append(run_job(S, st, name, "A1", "nsl", seed, tag="kauto", extra=("--prototypes", "auto")))
+            J.append(run_job(S, st, name, "A1", "unsw", seed, tag="kauto", extra=("--prototypes", "auto")))
+            J.append(run_job(S, st, name, "A3", "nsl", seed, tag="t1", extra=("--calib", "single")))
+            J.append(run_job(S, st, name, "A3", "nsl", seed, tag="pi05", extra=("--fix_pi", "0.5")))
+            J.append(run_job(S, st, name, "A5", "nsl", seed, tag="m3", extra=("--buffer_mult", "3")))
+    elif name == "sweep":
+        for seed in S.seeds:
+            for f in ("0", "0.05", "0.1", "0.2", "0.3"):
+                J.append(run_job(S, st, name, "A0", "nsl", seed, tag=f"flip{f}", extra=("--flip_percent", f)))
+    else:
+        raise ValueError(f"unknown phase {name}")
+    return J
+
+
+# ---------------------------------------------------------------------------------------------- phase decisions
+def choose_unsw_epochs(S: Settings, st: dict, log=print) -> int:
+    """G9: keep the initial-epoch setting whose A0 test acc/F1 is closest to the paper (89.19 / 90.14)."""
+    sfx = f"_smoke{S.stream_limit}" if S.stream_limit else ""
+    if S.unsw_epochs != "auto":
+        _copy_untagged(S, int(S.unsw_epochs), sfx)
+        return int(S.unsw_epochs)
+    scores = {}
+    for e in S.unsw_epoch_options:
+        fs = [json.loads(p.read_text(encoding="utf-8"))["final"]
+              for p in (_abs(S.out) / f"A0_unsw_{s}_e{e}{sfx}.json" for s in S.seeds) if p.exists()]
+        if fs:
+            acc, f1 = 100 * np.mean([f["acc"] for f in fs]), 100 * np.mean([f["f1"] for f in fs])
+            scores[e] = {"n": len(fs), "acc": acc, "f1": f1,
+                         "distance": abs(acc - PAPER["unsw"]["acc"]) + abs(f1 - PAPER["unsw"]["f1"])}
+    if not scores:
+        log("  UNSW epochs: no A0 UNSW runs yet -> 800 (README)")
+        return 800
+    best = min(scores, key=lambda e: (scores[e]["distance"], -e))
+    _abs(S.out).mkdir(parents=True, exist_ok=True)
+    (_abs(S.out) / "unsw_epochs.json").write_text(json.dumps({"chosen": best, "scores": scores}, indent=1),
+                                                  encoding="utf-8")
+    log(f"  UNSW epochs (G9): {best}  " + "  ".join(
+        f"e{e}: acc {v['acc']:.2f} F1 {v['f1']:.2f} (n={v['n']})" for e, v in scores.items()))
+    _copy_untagged(S, best, sfx)
+    return best
+
+
+def _copy_untagged(S: Settings, best: int, sfx: str) -> None:
+    """The untagged A0 UNSW run IS the chosen tagged run (same config): copy it instead of re-running."""
+    for s in S.seeds:
+        src = _abs(S.out) / f"A0_unsw_{s}_e{best}{sfx}.json"
+        dst = _abs(S.out) / f"A0_unsw_{s}{sfx}.json"
+        if src.exists() and not dst.exists():
+            r = json.loads(src.read_text(encoding="utf-8"))
+            r["config"]["tag"] = ""
+            r["config"]["copied_from"] = src.name
+            dst.write_text(json.dumps(r, indent=1), encoding="utf-8")
+
+
+def select_grid(S: Settings, st: dict, log=print) -> list:
+    cmd = [sys.executable, "scripts/grid.py", "--select_only", "--out", f"{S.out}/grid",
+           "--stream_limit", str(S.grid_limit), "--seeds", ",".join(map(str, S.grid_seeds))]
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env={**os.environ, "PYTHONUTF8": "1"})
+    if r.returncode != 0:
+        log("  grid selection failed:\n" + r.stdout[-2000:] + r.stderr[-2000:])
+        return []
+    return load_grid_flags(S, log)
+
+
+def load_grid_flags(S: Settings, log=print) -> list:
+    p = _abs(S.out) / "grid" / "winner.json"
+    if not p.exists():
+        return []
+    w = json.loads(p.read_text(encoding="utf-8"))
+    log(f"  grid winner: {w['chosen']} ({'from grid' if w.get('from_grid') else 'no config beat A0 -> defaults'}, "
+        f"{w.get('n_configs')} configs)")
+    return list(w["flags"])
+
+
+# ---------------------------------------------------------------------------------------------- scheduler
+class Runner:
+    def __init__(self, S: Settings, log=print):
+        self.S, self.log = S, log
+        self.t0 = time.time()
+        self.running: dict = {}           # slot -> (job, Popen, t_start, logfile)
+        self.ready_keys: set = set()
+        self.rate: dict = {}              # (kind, ds) -> [seconds per unit frac]
+        self.stats = {"done": [], "failed": [], "skipped": 0, "deferred": [], "killed": []}
+        self.logdir = _abs(S.out) / "logs_runner"
+        self.logdir.mkdir(parents=True, exist_ok=True)
+        self.stopped = False
+        self.retry: list = []
+
+    def elapsed(self) -> float:
+        return time.time() - self.t0
+
+    @staticmethod
+    def _rkey(j: Job) -> tuple:
+        return (j.kind, j.ds, "full" if j.frac >= 0.5 else "reduced")
+
+    def est(self, j: Job) -> float:
+        r = self.rate.get(self._rkey(j))
+        if r:
+            return float(np.median(r)) * (1.0 if j.frac >= 0.5 else j.frac)
+        full = self.rate.get((j.kind, j.ds, "full"))
+        return (float(np.median(full)) if full else EST_SEC[j.ds]) * j.frac
+
+    def _launch(self, j: Job, slot: int):
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1",
+               "OMP_NUM_THREADS": str(self.S.threads), "MKL_NUM_THREADS": str(self.S.threads),
+               "OPENBLAS_NUM_THREADS": str(self.S.threads),
+               "CUDA_VISIBLE_DEVICES": self.S.gpus[(slot if isinstance(slot, int) else len(self.running))
+                                                   % len(self.S.gpus)] if self.S.gpus else ""}
+        lp = self.logdir / f"{j.name}.log"
+        fh = open(lp, "w", encoding="utf-8")
+        p = subprocess.Popen(j.cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT, env=env)
+        self.running[slot] = (j, p, time.time(), fh, lp)
+        gpu = env["CUDA_VISIBLE_DEVICES"] or "cpu"
+        self.log(f"[{self._clock()}] start  {j.name}  (worker {slot}, {gpu}, ~{self.est(j) / 60:.0f} min)")
+
+    def _clock(self) -> str:
+        s = int(self.elapsed())
+        return f"{s // 3600:d}:{s % 3600 // 60:02d}"
+
+    def _reap(self):
+        for slot, (j, p, ts, fh, lp) in list(self.running.items()):
+            rc = p.poll()
+            if rc is None:
+                continue
+            fh.close()
+            dur = time.time() - ts
+            del self.running[slot]
+            ok = rc == 0 and (j.post(j, lp) if j.post else j.out.exists())
+            if ok:
+                self.rate.setdefault(self._rkey(j), []).append(dur if j.frac < 0.5 else dur / j.frac)
+                if j.key:
+                    self.ready_keys.add(j.key)
+                self.stats["done"].append(j.name)
+                self.log(f"[{self._clock()}] done   {j.name}  ({dur / 60:.1f} min)")
+            elif j.attempts == 0 and not self.stopped:
+                j.attempts += 1
+                self.retry.append(j)
+                self.log(f"[{self._clock()}] retry  {j.name} (exit {rc}; log {lp.name})")
+            else:
+                self.stats["failed"].append(j.name)
+                tail = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+                self.log(f"[{self._clock()}] FAILED {j.name} (exit {rc}, {dur / 60:.1f} min) — last lines of {lp.name}:\n    "
+                         + "\n    ".join(tail))
+            self.save_state()
+
+    def _can_start(self, j: Job) -> bool:
+        if j.key is None or j.key in self.ready_keys:
+            return True
+        return all(rj.key != j.key for rj, *_ in self.running.values())   # one job per new checkpoint
+
+    def kill_all(self, why: str):
+        for slot, (j, p, ts, fh, lp) in list(self.running.items()):
+            p.kill()
+            p.wait()
+            fh.close()
+            self.stats["killed"].append(j.name)
+            self.log(f"[{self._clock()}] killed {j.name} ({why})")
+        self.running.clear()
+
+    def execute(self, jobs: list[Job]) -> None:
+        """Run `jobs`; return when all of their blocking jobs finished (or the budget ran out)."""
+        S = self.S
+        pending = []
+        for j in jobs:
+            if j.out.exists():
+                self.stats["skipped"] += 1
+                if j.key:
+                    self.ready_keys.add(j.key)
+            else:
+                pending.append(j)
+        last_beat = time.time()
+        while True:
+            self._reap()
+            pending += [j for j in self.retry if j in jobs]
+            self.retry = [j for j in self.retry if j not in jobs]
+            if self.elapsed() > S.hard_stop_h * 3600:
+                self.kill_all("hard stop")
+                self.stopped = True
+            if self.stopped:
+                self.stats["deferred"] += [j.name for j in pending]
+                return
+            for j in [j for j in pending if j.kind == "original"]:      # own slots: never hold a worker for hours
+                if self.elapsed() + self.est(j) <= S.budget_h * 3600:
+                    pending.remove(j)
+                    self._launch(j, f"orig-{j.ds}")
+            free = [s for s in range(S.n_parallel) if s not in self.running]
+            for slot in free:
+                fits = [j for j in pending if self._can_start(j)
+                        and self.elapsed() + self.est(j) <= S.budget_h * 3600]
+                if not fits:
+                    break
+                j = fits[0]
+                pending.remove(j)
+                self._launch(j, slot)
+            mine = [j for j, *_ in self.running.values() if j.blocking and jobs and j.phase == jobs[0].phase]
+            if not mine and (not pending or not any(self.elapsed() + self.est(j) <= S.budget_h * 3600 for j in pending)):
+                if pending:
+                    self.log(f"[{self._clock()}] budget: {len(pending)} job(s) of this phase deferred to the next session")
+                    self.stats["deferred"] += [j.name for j in pending]
+                    if not self.running:
+                        self.stopped = True
+                return
+            if time.time() - last_beat > 600:
+                last_beat = time.time()
+                self.log(f"[{self._clock()}] running: " + ", ".join(j.name for j, *_ in self.running.values())
+                         + f" | pending in phase: {len(pending)}")
+            time.sleep(3)
+
+    def save_state(self, extra: dict | None = None):
+        st = {"elapsed_h": self.elapsed() / 3600, "settings": {k: (list(v) if isinstance(v, tuple) else v)
+                                                               for k, v in self.S.__dict__.items()},
+              **{k: v for k, v in self.stats.items()},
+              "sec_per_full_run": {f"{k[0]}:{k[1]}": float(np.median(v)) for k, v in self.rate.items() if k[2] == "full"},
+              "sec_per_reduced_run": {f"{k[0]}:{k[1]}": float(np.median(v)) for k, v in self.rate.items() if k[2] == "reduced"}}
+        if extra:
+            st.update(extra)
+        (ROOT / STATE_FILE).write_text(json.dumps(st, indent=1, default=str), encoding="utf-8")
+
+
+def run_all(S: Settings, log=print) -> dict:
+    st = {"unsw_epochs": int(S.unsw_epochs) if S.unsw_epochs != "auto" else 800, "grid_flags": load_grid_flags(S, log)}
+    p = _abs(S.out) / "unsw_epochs.json"
+    if S.unsw_epochs == "auto" and p.exists():
+        st["unsw_epochs"] = json.loads(p.read_text(encoding="utf-8"))["chosen"]
+    R = Runner(S, log)
+    log(f"runner: phases {S.phases}, seeds {S.seeds}, {S.n_parallel} workers x {S.threads} threads, "
+        f"GPUs {S.gpus or 'none (CPU)'}, budget {S.budget_h} h (hard stop {S.hard_stop_h} h)")
+    try:
+        for ph in [p for p in ALL_PHASES if p in S.phases]:
+            if R.stopped:
+                break
+            jobs = build_phase(ph, S, st)
+            log(f"\n=== phase {ph}: {len(jobs)} jobs ===")
+            R.execute(jobs)
+            if ph == "baseline":
+                st["unsw_epochs"] = choose_unsw_epochs(S, st, log)
+            if ph == "grid" and not R.stopped:
+                st["grid_flags"] = select_grid(S, st, log)
+            R.save_state({"unsw_epochs": st["unsw_epochs"], "grid_flags": st["grid_flags"]})
+        if R.running:                                    # unmodified-script runs may still be going
+            log("\nwaiting for: " + ", ".join(j.name for j, *_ in R.running.values()))
+            while R.running:
+                R._reap()
+                if R.elapsed() > S.hard_stop_h * 3600:
+                    R.kill_all("hard stop")
+                    break
+                time.sleep(3)
+    finally:
+        if R.running:
+            R.kill_all("runner interrupted")
+        R.save_state({"unsw_epochs": st["unsw_epochs"], "grid_flags": st["grid_flags"]})
+    s = R.stats
+    log(f"\nrunner finished after {R.elapsed() / 3600:.2f} h: {len(s['done'])} done, {s['skipped']} already there, "
+        f"{len(s['failed'])} failed, {len(s['deferred'])} deferred, {len(s['killed'])} killed")
+    if s["deferred"] or s["killed"]:
+        log("NOT COMPLETE: attach this notebook's output as input to a new session and run again (finished runs are kept).")
+    return s
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--phases", default=",".join(ALL_PHASES))
+    ap.add_argument("--seeds", default="5009,5010,5011,5012,5013")
+    ap.add_argument("--no_original", action="store_true")
+    ap.add_argument("--unsw_epochs", default="auto")
+    ap.add_argument("--unsw_epoch_options", default="800,300")
+    ap.add_argument("--grid_limit", type=int, default=20_000)
+    ap.add_argument("--grid_seeds", default="101,102")
+    ap.add_argument("--parallel", type=int, default=3)
+    ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--gpus", default="", help="e.g. '0,1'; empty = CPU")
+    ap.add_argument("--budget_h", type=float, default=10.5)
+    ap.add_argument("--hard_stop_h", type=float, default=11.25)
+    ap.add_argument("--stream_limit", type=int, default=0)
+    ap.add_argument("--out", default="results")
+    a = ap.parse_args(argv)
+    S = Settings(seeds=[int(s) for s in a.seeds.split(",")], phases=a.phases.split(","),
+                 run_original={"nsl": not a.no_original, "unsw": not a.no_original},
+                 unsw_epochs=a.unsw_epochs if a.unsw_epochs == "auto" else int(a.unsw_epochs),
+                 unsw_epoch_options=tuple(int(e) for e in a.unsw_epoch_options.split(",")),
+                 grid_limit=a.grid_limit, grid_seeds=tuple(int(s) for s in a.grid_seeds.split(",")),
+                 n_parallel=a.parallel, threads=a.threads, gpus=[g for g in a.gpus.split(",") if g],
+                 budget_h=a.budget_h, hard_stop_h=a.hard_stop_h, stream_limit=a.stream_limit, out=a.out)
+    s = run_all(S)
+    return 1 if s["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

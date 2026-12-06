@@ -3,3 +3,7 @@ __pycache__/
 .pytest_cache/
 results/*_smoke*.json
 results/grid_smoke/
+kaggle/*.zip
+ueft_work/
+runner_state.json
+results/logs_runner/

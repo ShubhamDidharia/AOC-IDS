@@ -109,7 +109,7 @@ def main():
               f"Configs evaluated: {len(rows)} / {len(configs)}."]
     out.mkdir(parents=True, exist_ok=True)
     (out / "grid.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    if a.out == "results/grid" and not a.stream_limit:          # only the real (full) grid goes to tables/
+    if a.out == "results/grid":                                # the real grid (full or reduced) goes to tables/
         tbl = ROOT / "results/tables/grid.md"
         tbl.parent.mkdir(parents=True, exist_ok=True)
         tbl.write_text("\n".join(lines) + "\n", encoding="utf-8")
