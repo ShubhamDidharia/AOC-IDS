@@ -323,3 +323,10 @@ Loose ends from Phases 0–7 fixed; everything below is ready for the full runs.
   - Tables, the 6 plots, the headline and the zip were all produced.
   - A second execution skipped the 92 finished runs and ran only the missing one (resume works).
   - Not tested here: GPUs, and the unmodified-script runs on full data (their log parser is unit-tested).
+
+## Kaggle fix: checkpoint RNG restore on GPU (2026-12-06)
+- **First Kaggle run:** the baseline phase finished. A0 5 seeds NSL + UNSW at both epoch options, and the unmodified script on NSL. G9 chose **800** epochs for UNSW (acc 89.51 / F1 90.07, vs 88.44 / 89.61 at 300).
+- **Bug:** every run that *loads* a cached initial-model checkpoint crashed with `TypeError: RNG state must be a torch.ByteTensor`. That covers the grid, A1/A3–A6, and every second run sharing a checkpoint. `torch.load(map_location="cuda")` moves the saved CPU RNG state onto the GPU. This never happened on CPU, which is why local tests missed it.
+- **Fix:** `ueft/loop.py::_set_rng_state` moves the states back to the CPU, and restores CUDA states per visible device. The fix is RNG plumbing only; it does not change results.
+- **Tests:** new `tests/test_rng_restore.py` (CPU round trip; non-CPU state gets moved; GPU round trip runs only where CUDA exists). `pytest -q` → 41 passed, 1 skipped.
+- **Side effect of the failed run:** the grid selected "defaults, 0 configs". This is recomputed when the grid phase reruns.

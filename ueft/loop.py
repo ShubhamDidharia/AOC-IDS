@@ -106,11 +106,14 @@ def _rng_state():
 
 
 def _set_rng_state(st):
-    torch.set_rng_state(st["torch"])
+    # RNG states must be CPU ByteTensors; torch.load(map_location="cuda") moves them to the GPU, so bring them back.
+    torch.set_rng_state(st["torch"].cpu())
     np.random.set_state(st["numpy"])
     random.setstate(st["random"])
     if "cuda" in st and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(st["cuda"])
+        cuda = [s.cpu() for s in st["cuda"]][:torch.cuda.device_count()]
+        for i, s in enumerate(cuda):
+            torch.cuda.set_rng_state(s, i)
 
 
 def _x0_normal(st: OnlineState) -> torch.Tensor:
