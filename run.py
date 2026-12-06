@@ -14,7 +14,7 @@ from pathlib import Path
 import torch
 
 from ueft.config import parse_config
-from ueft.data import load_dataset
+from ueft.data import load_dataset, mode_mask
 from ueft.loop import final_eval, online_phase
 from ueft.metrics import git_hash, write_json
 
@@ -35,8 +35,9 @@ def result_path(cfg, seed) -> Path:
 def run_one(cfg, data, seed, device, log=print) -> dict:
     t0 = time.time()
     st = online_phase(cfg, data.x_train, data.y_train, seed, device, log=log,
-                      feature_names=data.feature_names)
-    final, _ = final_eval(cfg, st, data.x_test, data.y_test, device, data.test_family)
+                      feature_names=data.feature_names, data=data)
+    mm = mode_mask(data.x_test, data.y_test, data.feature_names, cfg.dataset) if cfg.shift == "benign_holdout" else None
+    final, _ = final_eval(cfg, st, data.x_test, data.y_test, device, data.test_family, mode_mask=mm)
     final["sec_total"] = time.time() - t0
     final["sec_initial"] = st.sec_initial
     final["ckpt_loaded"] = st.ckpt_loaded

@@ -26,6 +26,7 @@ class Dataset:
     y_test: torch.Tensor
     test_family: np.ndarray | None  # NSL labels5 of the test file (per-family recall only)
     feature_names: list[str]
+    train_family: np.ndarray | None = None  # NSL labels5 of the train file (shift streams only, §7.2)
 
 
 def _split_xy(df: pd.DataFrame, dataset: str):
@@ -66,7 +67,9 @@ def load_dataset(dataset: str, scaler: str = "per_split", root: Path = ROOT) -> 
         raise ValueError(f"unknown scaler {scaler}")
 
     fam = test_df["labels5"].to_numpy() if dataset == "nsl" else None
+    tr_fam = train_df["labels5"].to_numpy() if dataset == "nsl" else None
     return Dataset(
+        train_family=tr_fam,
         x_train=torch.from_numpy(xtr.astype(np.float32)),
         y_train=torch.from_numpy(ytr).long(),
         x_test=torch.from_numpy(xte.astype(np.float32)),
@@ -86,4 +89,57 @@ def split_labelled_stream(x, y, percent: float, seed: int, stream_limit: int | N
         xs, ys = xs[:stream_limit], ys[:stream_limit]
     return x0, xs, y0, ys
 
-# TODO(spec): shift-stream builders S1/S2 (SPEC §7.2) belong to Phase 4.
+def split_indices(n: int, percent: float, seed: int, stream_limit: int | None = None):
+    """Row indices of X0 and of the stream, identical to split_labelled_stream's split
+    (ShuffleSplit permutations depend only on n and random_state)."""
+    i0, i_s = train_test_split(np.arange(n), test_size=percent, random_state=seed)
+    if stream_limit:
+        i_s = i_s[:stream_limit]
+    return i0, i_s
+
+
+# --- shift streams (SPEC §7.2). Built from the TRAINING file only; the test set is untouched. ---
+SHIFT_SERVICE = {"nsl": "service_domain_u", "unsw": "service_dns"}
+SHIFT_FAMILY = "R2L"
+SHIFT_RNG_OFFSET = 202      # documented offset: interleaving of injected rows in the second half
+
+
+def mode_mask(x: torch.Tensor, y: torch.Tensor, feature_names: list[str], dataset: str) -> np.ndarray:
+    """S1 benign mode: normals whose one-hot service column is set."""
+    j = feature_names.index(SHIFT_SERVICE[dataset])
+    return (x[:, j].numpy() > 0.5) & (y.numpy() == 0)
+
+
+def _second_half_injection(n_rest: int, held: np.ndarray, rest: np.ndarray, seed: int) -> np.ndarray:
+    """Order = first half of `rest` (unchanged), then the second half of `rest` shuffled with `held`."""
+    half = (n_rest + len(held)) // 2
+    first, second = rest[:half], np.concatenate([rest[half:], held])
+    rng = np.random.default_rng(seed + SHIFT_RNG_OFFSET)
+    return np.concatenate([first, second[rng.permutation(len(second))]])
+
+
+def build_shift(kind: str, data: "Dataset", dataset: str, x0, y0, xs, ys, i0, i_s, seed: int):
+    """Apply a shift to (X0, stream). Returns x0, y0, xs, ys, tag (bool per stream row: injected rows).
+
+    S1 benign_holdout: drop the mode normals from X0; mode rows of the stream appear only in its
+                       second half. tag = mode rows (their FPR is the per-round metric).
+    S2 family_holdout (NSL): drop R2L from X0; R2L rows of the stream appear only in its second half.
+                       tag = R2L rows (their recall is the per-round metric).
+    """
+    if kind == "benign_holdout":
+        m0 = mode_mask(x0, y0, data.feature_names, dataset)
+        ms = mode_mask(xs, ys, data.feature_names, dataset)
+    elif kind == "family_holdout":
+        if data.train_family is None:
+            raise SystemExit("family_holdout needs NSL labels5")
+        m0 = data.train_family[i0] == SHIFT_FAMILY
+        ms = data.train_family[i_s] == SHIFT_FAMILY
+    else:
+        raise ValueError(kind)
+    keep0 = torch.as_tensor(~m0)
+    x0, y0 = x0[keep0], y0[keep0]
+    held, rest = np.flatnonzero(ms), np.flatnonzero(~ms)
+    order = _second_half_injection(len(rest), held, rest, seed)
+    tag = ms[order]
+    order_t = torch.as_tensor(order)
+    return x0, y0, xs[order_t], ys[order_t], tag

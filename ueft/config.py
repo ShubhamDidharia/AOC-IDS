@@ -32,8 +32,12 @@ class Config:
     conf_hi_a: float = 0.6          # ✱ SPEC §4.4 / §7.3 grid
     q_max: int = 2                  # SPEC §4.4 quarantine re-scores before drop
     review_budget: float = 0.0      # SPEC §4.4 analyst labels (OFF; separate labelled arm only)
+    drift: bool = False             # SPEC §4.5 C5 PSI monitor (needs triage)
+    anchor_track: bool = False      # SPEC §4.5 C5 anchor reservoir (needs triage)
+    psi_ref: str = "all_x0n"        # all_x0n = SPEC; pred_normal = DEVIATION (see ueft/drift.py)
+    drift_scope: str = "pred_normal"  # pred_normal = SPEC; both = DEVIATION: + whole-batch channel (ueft/drift.py)
     scaler: str = "per_split"       # SPEC §2 G7
-    shift: str = "none"             # SPEC §7.2; builders arrive in Phase 4
+    shift: str = "none"             # SPEC §7.2: none | benign_holdout (S1) | family_holdout (S2, NSL)
     # run management
     arm: str = "A0"
     tag: str = ""                   # appended to the result filename (e.g. 'flip0.05')
@@ -61,7 +65,10 @@ PRESETS: dict[str, dict] = {
                triage=True, flip_percent=0.0),
     "A3": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0),
-    # TODO(spec): A4..A6 are added in Phases 4-6.
+    "A4": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+               triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
+               drift_scope="both"),
+    # TODO(spec): A5, A6 are added in Phases 5-6.
 }
 
 
@@ -103,7 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--q_max", type=int, default=None)
     p.add_argument("--review_budget", type=float, default=None)
     p.add_argument("--scaler", choices=["per_split", "train_fit"], default=None)
-    p.add_argument("--shift", choices=["none"], default=None)
+    p.add_argument("--shift", choices=["none", "benign_holdout", "family_holdout"], default=None)
+    p.add_argument("--drift", action="store_const", const=True, default=None)
+    p.add_argument("--anchor_track", action="store_const", const=True, default=None)
+    p.add_argument("--psi_ref", choices=["all_x0n", "pred_normal"], default=None)
+    p.add_argument("--drift_scope", choices=["pred_normal", "both"], default=None)
     p.add_argument("--arm", type=str, default=None)
     p.add_argument("--tag", type=str, default=None)
     p.add_argument("--stream_limit", type=int, default=None)
@@ -126,6 +137,8 @@ def parse_config(argv=None) -> Config:
         if v is None:
             continue
         setattr(cfg, k, _parse_seeds(v) if k == "seeds" else v)
+    if (cfg.drift or cfg.anchor_track) and not cfg.triage:
+        raise SystemExit("--drift/--anchor_track need --triage")
     if cfg.triage:
         if not (cfg.evidence and cfg.calibrate):
             raise SystemExit("--triage needs --evidence and --calibrate")

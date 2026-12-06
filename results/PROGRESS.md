@@ -100,3 +100,54 @@
 - **Finding:** π = 0.5 brings the *ungated* posterior head close to A0 (17.7 vs 16.5) but barely moves the gated arm (21.7 → 20.8). With the gate on, the main FPR driver is the selection bias: hard normals never enter the pool, the normal component narrows (seed 5010: σ_n 0.0067 → 0.0011) and stream FPR climbs (0.20 → 0.37), while Accept drifts towards attack (frac_attack 0.45 → 0.58 vs true 0.47). Round-0 stream FPR is also still above A0 on seed 5010 (0.20 vs 0.12) with the same initial model, so the fused posterior rule adds some false positives on its own.
 - **Phase 3 status (dev proxy):** test-FPR criterion **FAILED** with and without π = 0.5; the other three criteria pass. `--fix_pi` stays available but off by default. The full Kaggle runs decide the final verdict.
 - **Decision (user, 2026-12-06):** record Phase 3 as FAILED on the test-FPR criterion and stop. Phase 4 starts on the user's request. Defaults unchanged: A2/A3 use free π (`--fix_pi` off).
+
+## Phase 4 — FAILED on the label-free injected-mode FPR criterion (dev proxy); other 2 criteria PASS; analyst arm documented as positive result  (2026-12-06)
+- **Started by user decision** although Phase 3 failed its FPR criterion (CLAUDE.md normally blocks this).
+- **What changed:** `ueft/drift.py` (per-dim 10-quantile bins from X0-normal embeddings under the current model, PSI with ε = 1e-4, frozen + EMA (β = 0.2) references, D_t = rolling mean of 3 PSI_ema, `AnchorReservoir` FIFO capped at 0.5·|X0 normals|); `data.py` shift streams S1 `benign_holdout` (NSL service_domain_u / UNSW service_dns) and S2 `family_holdout` (NSL R2L), injected only in the stream's second half (own RNG, seed + 202); loop: D_t feeds triage, accepted normals update the EMA, accepted normals with conf ≥ 0.9 and nov_hi = 0 enter the reservoir, anchor pool = X0 normals ∪ reservoir (prototypes + Mahalanobis); per-round shift metrics `tag_n`, `tag_pred_attack` (S1 = FPR on the injected mode, S2 = recall on R2L), `tag_accept_frac`, `tag_accept_acc`; final `mode_fpr` on test normals of the held-out service (S1). Flags `--drift --anchor_track --shift {none,benign_holdout,family_holdout}`; preset **A4**.
+- **Implementation choices (spec silent):** EMA proportions start at the frozen ones and are re-applied to each round's edges; a batch without predicted normals gives PSI = NaN and is left out of D_t; S1/S2 apply the stream limit before reordering (dev runs).
+- **Tests:** `pytest -q` → 26 passed in 88 s. New `test_drift_shift.py`: PSI ≈ 0 on same distribution and > 0.25 under a 1-σ shift; ε keeps empty bins finite; EMA absorbs a permanent shift (D_t rises then falls back < 0.05) while PSI_frozen stays > 0.25; rolling window = mean of last 3; no-predicted-normal batch skipped; reservoir FIFO cap; S1/S2 builders (held-out rows absent from X0, injected only in the second half, stream is a permutation).
+- **Blocker found in the first A4 run (S1, seed 5009):** PSI = 1.37 in round 0, before any shift. D_t ≫ 0.25 → drift_hi = 1 → Accept = 0 in every round, so the EMA never absorbs and the model stops adapting (pool frozen at |X0|).
+- **Cause (measured on the initial models, 3 seeds, unshifted stream):** step 3 computes PSI on the batch's *predicted* normals, but step 1 bins the reference on *all* X0 normals. 22–32 % of X0 normals are predicted attack, so the two sides are different subsets:
+  - all X0 normals vs batch predicted normals: PSI 0.385 / 0.175 / 0.156
+  - X0 normals *predicted normal* vs batch predicted normals: PSI 0.013 / 0.013 / 0.012 (= noise floor; two halves of X0 normals give 0.008–0.011)
+  - true stream normals vs X0 normals: 0.011–0.012; non-mode normals vs a batch with 30 % domain_u injected: 0.24–0.29 (the S1 signal is detectable).
+- **Proposed fix (needs decision):** apply the same predicted-normal filter to the reference (bins and frozen proportions from X0 normals the current model predicts as normal).
+- **Second risk (spec design):** Accept ≥ τ_acc = 0.5 needs drift_hi ≤ 0.5, i.e. D_t ≤ 0.175. Any shift that pushes D_t above that blocks all Accepts, so the EMA cannot absorb and D_t cannot fall back. The S1 injection measures 0.24–0.29, so this may still happen after the fix; to be checked in the S1 runs.
+- **Decision (user, 2026-12-06): restrict the PSI reference** → `--psi_ref pred_normal` (DEVIATION; default `all_x0n` = spec; on in A4). Baseline PSI on S1 fell from 1.37 to ≈ 0.013 and Accept recovered (62–76 %).
+- **Next issue:** the injected S1 mode (domain_u normals) is predicted attack 100 % of the time, so the spec's predicted-normal PSI never sees it (D_t flat ≈ 0.02).
+- **Decision (user, 2026-12-06): fix it before Phase 4 is done** → `--drift_scope both` (DEVIATION; default `pred_normal` = spec; on in A4): a second PSI channel on the WHOLE batch vs all X0 embeddings, with an EMA reference that absorbs every batch; D_t = max of the two channels. New test `test_whole_batch_channel_sees_mode_hidden_from_predicted_normals`. `pytest -q` → 27 passed in 94 s (CPU, alone).
+- **Dev runs (NSL, seeds 5009–5011, 20k stream; `scripts/run_dev_phase4.sh`)**, test metrics mean ± SD:
+
+  | arm | stream | F1 | FPR | test FPR on held-out service | R2L recall |
+  |---|---|---|---|---|---|
+  | A0 | static | 89.68 ± 3.01 | 16.54 ± 3.90 | – | – |
+  | A3 | static | 90.48 ± 1.10 | 21.65 ± 4.00 | – | – |
+  | A4 | static | 90.47 ± 1.02 | 21.83 ± 3.75 | – | – |
+  | A0 | S1 benign holdout | 84.50 ± 4.86 | 18.48 ± 7.08 | 0.16 / 1.00 / 1.00 | – |
+  | A3 | S1 | 87.87 ± 0.93 | 28.59 ± 5.80 | 1.00 / 1.00 / 1.00 | – |
+  | A4 | S1 | 87.81 ± 0.89 | 28.79 ± 5.96 | 1.00 / 1.00 / 1.00 | – |
+  | A0 | S2 R2L holdout | 88.74 ± 3.98 | 16.02 ± 3.97 | – | 0.99 / 0.47 / 0.90 |
+  | A3 | S2 | 89.42 ± 1.06 | 15.03 ± 1.32 | – | 0.88 / 0.66 / 0.70 |
+  | A4 | S2 | 89.26 ± 1.25 | 15.20 ± 1.98 | – | 0.90 / 0.62 / 0.69 |
+
+- **D_t on S1 (A4), rounds 0–9** — injection at round 5:
+  - 5009: 0.013 0.015 0.016 0.015 0.013 | **0.033 0.048 0.060** 0.039 0.029; PSI_frozen (whole batch) 0.004 → 0.077–0.088
+  - 5010: 0.016 0.014 0.014 0.014 0.014 | **0.031 0.048 0.057** 0.037 0.026; PSI_frozen 0.004 → 0.078–0.092
+  - 5011: 0.018 0.016 0.017 0.018 0.019 | **0.029 0.047 0.054** 0.039 0.024; PSI_frozen 0.005 → 0.068–0.091
+- **Done-when (dev proxy):**
+  - Static: A4 within ±0.5 F1 of A3 → −0.12 / +0.08 / 0.00 pp → **PASS**.
+  - S1: D_t rises at injection and falls back (EMA absorption) while PSI_frozen stays high → 3/3 seeds → **PASS** (with `--drift_scope both`).
+  - S1: A4 FPR on the injected mode after injection < A3 → 1.00 vs 1.00 every round, every seed → **FAIL**.
+- **Why the mode FPR cannot move:** D_t peaks at 0.054–0.060, below the 0.10 start of drift_hi, so routing never changes (Review rises 0.16 → 0.29 only through the existing low-confidence/novelty rules). More fundamentally, the injected rows are predicted attack, so they can only reach training or the anchor reservoir as *attacks*; the gate keeps them out (tag_accept_frac = 0), but nothing in C1–C5 can relabel a new benign mode as normal without labels. S2 R2L (≈ 1 % of rows) does not move PSI at all (D_all ≈ 0.005).
+- **Other S1 observation:** the gated arms (A3/A4) have much higher S1 test FPR than A0 (28.6 / 28.8 vs 18.5).
+- **Decision (user, 2026-12-06): run the analyst arm** (`--review_budget β`, SPEC §4.4: an analyst labels the top-β fraction of each batch by risk R from the Review queue with stream ground truth; reported as a separate, clearly labelled arm — **it uses labels**).
+  - 20k-row dev stream (5 rounds after injection), seeds 5009–5011, β = 0.05 / 0.10: injected-mode FPR stays 1.00 every round on every seed; test mode FPR 1.00 / 1.00 / 0.998. The labelled Review items are ≈ 90 % true normals predicted attack (review_err 0.89–0.96), so the analyst does correct them; 5 rounds were not enough to move the model.
+  - Longer stream, seed 5009, 60k rows (15 rounds after injection):
+
+    | arm | mode FPR after injection, by round | test mode FPR | test FPR | test F1 |
+    |---|---|---|---|---|
+    | A4 (no labels) | 1.00 × 15 | 1.000 | 32.24 | 87.80 |
+    | A4 + analyst β = 0.10 (200 labels/round) | 1.00 × 5, then 0.22 0.17 0.15 0.17 0.12 0.16 0.17 0.17 0.16 0.14 | **0.177** | **23.10** | **90.39** |
+
+  - Reading: without labels nothing in C1–C5 can recover a benign mode the model calls attack; with ≈ 1,000 analyst labels (5 rounds × 200) the mode FPR drops from 100 % to ≈ 15 % and stays there, and overall test FPR falls 9 pp. Single seed — confirm on the Kaggle full runs.
+- **Decision (user, 2026-12-06):** record Phase 4 as FAILED on the label-free injected-mode FPR criterion (A4 vs A3: 100 % vs 100 %). Static-stream F1 and the D_t rise-and-fall criteria pass (with `--psi_ref pred_normal` and `--drift_scope both`). The `--review_budget` analyst arm is the documented positive result (S1, seed 5009, 60k rows: mode FPR 100 % → 17.7 %), reported separately because it uses labels. Phase 5 starts on the user's request.

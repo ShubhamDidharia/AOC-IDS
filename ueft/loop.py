@@ -21,7 +21,8 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from .backbone import AE, BS, LR, TEM, CRCLoss, setup_seed
 from .config import Config
-from .data import Dataset, split_labelled_stream
+from .data import Dataset, build_shift, split_indices, split_labelled_stream
+from .drift import AnchorReservoir, DriftMonitor
 from . import calibration as cal
 from .evidence import MahalanobisNovelty, evidence_vector
 from .head import apply_posterior, fit_posterior, legacy_head
@@ -53,6 +54,13 @@ class OnlineState:
     review_risk: list = field(default_factory=list)
     review_y: list = field(default_factory=list)
     review_pred: list = field(default_factory=list)
+    # C5 (SPEC §4.5)
+    drift: DriftMonitor | None = None
+    reservoir: AnchorReservoir | None = None
+    v_x0n_en: np.ndarray | None = None      # X0-normal encoder embeddings, current model (this round)
+    v_x0n_pred_en: np.ndarray | None = None # ... of those the current model predicts as normal
+    v_x0_en: np.ndarray | None = None       # all X0 embeddings (whole-batch drift channel)
+    drift_all: DriftMonitor | None = None   # DEVIATION --drift_scope both
 
 
 def _train(model, optimizer, criterion, loader, n_epochs, device, log=None):
@@ -115,7 +123,10 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
         out = legacy_head(normal_temp, normal_recon_temp, st.x_pool, st.y_det, x, model)
         return out, {"K": 1}
     # posterior head (C1): prototypes follow the current model on the anchor pool (G2)
-    v_anchor = embed(model, _x0_normal(st))
+    x0n = _x0_normal(st)
+    x_anchor = x0n if not st.reservoir or len(st.reservoir) == 0 else torch.cat((x0n, st.reservoir.x))
+    v_anchor = embed(model, x_anchor)       # anchor pool P_t = X0 normals ∪ anchor reservoir (§4.1, §4.5)
+    st.v_x0n_en = v_anchor["en"][:len(x0n)]
     moved = st.protos.update(v_anchor)
     fits = fit_posterior(st.protos, model, st.x_pool, st.y_det, fix_pi=cfg.fix_pi)
     out = apply_posterior(st.protos, fits, model, x)
@@ -125,8 +136,12 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
         nov = MahalanobisNovelty(v_anchor["en"], st.protos.cents["en"])
         out["ev"] = evidence_vector(out, nov)
     if cfg.calibrate:  # C3 (SPEC §4.3): T fit on X0 scores with their true labels
-        z0 = apply_posterior(st.protos, fits, model, st.x0)["z"]
+        out0 = apply_posterior(st.protos, fits, model, st.x0)
+        z0 = out0["z"]
         y0 = st.y0.detach().cpu().numpy()
+        # PSI reference = X0 normals the current model predicts as normal (DEVIATION --psi_ref pred_normal)
+        st.v_x0n_pred_en = out0["v_en"][(y0 == 0) & (z0 <= 0)]
+        st.v_x0_en = out0["v_en"]
         if cfg.calib == "classwise":   # DEVIATION, see ueft/calibration.py
             T_n, T_a = cal.fit_temperature_classwise(z0, y0)
             T = {"n": T_n, "a": T_a}
@@ -209,11 +224,29 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
     nq = 0 if st.q_x is None else len(st.q_x)
     x_all = xb if nq == 0 else torch.cat((xb.to(device), st.q_x))
     out_all, head_log = _predict(cfg, st, x_all)
-    tri = triage(out_all["conf"], out_all["ev"]["n"], out_all["ev"]["d_ED"],
-                 out_all["ev"]["branch_conflict"], out_all["pred"].numpy(), drift=0.0,
-                 p=TriageParams(conf_hi_a=cfg.conf_hi_a, tau_acc=cfg.tau_acc, q_max=cfg.q_max))
-    tier, pred_all = tri["tier"], out_all["pred"].numpy()
+    pred_all = out_all["pred"].numpy()
     b_idx, q_idx = np.arange(nb), np.arange(nb, nb + nq)
+
+    # --- C5 drift: PSI of the batch's predicted normals (batch only, not the queue)
+    dlog = {}
+    D_t = 0.0
+    if st.drift is not None:
+        pn = b_idx[pred_all[b_idx] == 0]
+        ref = st.v_x0n_pred_en if cfg.psi_ref == "pred_normal" else st.v_x0n_en
+        dlog = st.drift.step(ref, out_all["v_en"][pn])
+        dlog["n_ref"] = int(len(ref))
+        D_t = dlog["D_t"]
+        if st.drift_all is not None:   # whole-batch channel, absorbs every batch
+            da = st.drift_all.step(st.v_x0_en, out_all["v_en"][b_idx])
+            st.drift_all.absorb(out_all["v_en"][b_idx])
+            dlog.update(D_t_pred_normal=D_t, psi_frozen_all=da["psi_frozen"], psi_ema_all=da["psi_ema"],
+                        D_t_all=da["D_t"])
+            D_t = max(D_t, da["D_t"])
+            dlog["D_t"] = D_t
+    tri = triage(out_all["conf"], out_all["ev"]["n"], out_all["ev"]["d_ED"],
+                 out_all["ev"]["branch_conflict"], pred_all, drift=D_t,
+                 p=TriageParams(conf_hi_a=cfg.conf_hi_a, tau_acc=cfg.tau_acc, q_max=cfg.q_max))
+    tier = tri["tier"]
     tb, tq = tier[b_idx], tier[q_idx]
     yb_np = yb.numpy().astype(int)
 
@@ -236,6 +269,16 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
         st.x_pool = torch.cat([st.x_pool.to(device)] + [x.to(device) for x in x_add])
         st.y_pool = torch.cat([st.y_pool] + [y.to(device) for y in y_add])
     st.y_det = st.y_pool       # no RandomFlip with triage: training labels = detection labels
+
+    # --- C5: EMA reference absorbs accepted normals; anchor reservoir takes the safest of them
+    acc_n = acc[pred_all[acc] == 0] if len(acc) else acc
+    if st.drift is not None:
+        st.drift.absorb(out_all["v_en"][acc_n])
+    n_anchor = 0
+    if st.reservoir is not None and len(acc_n):
+        safe = acc_n[(out_all["conf"][acc_n] >= 0.9) & (tri["m"]["nov_hi"][acc_n] == 0)]
+        if len(safe):
+            n_anchor = st.reservoir.add(x_all[torch.as_tensor(safe)].to(device))
 
     # --- Quarantine: re-scored next round; dropped after q_max re-scores
     keep_old = q_idx[tq != ACCEPT] - nb
@@ -269,16 +312,24 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
         "quarantine_err": float((pred_all[new_q] != yb_np[new_q]).mean()) if len(new_q) else None,
         "review_budget_labelled": n_budget,
         "accept_mean_strength": float(tri["accept"][b_idx].mean()),
+        **dlog,
+        "anchor_added": n_anchor, "anchor_size": len(st.reservoir) if st.reservoir is not None else 0,
+        "_tier": tb,
     }
     return out_b, head_log, tlog
 
 
 def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
-                 feature_names: list[str] | None = None) -> OnlineState:
+                 feature_names: list[str] | None = None, data: Dataset | None = None) -> OnlineState:
     """Initial training on X0 (cached) + the online stream. Takes the TRAINING file only."""
     vlog = log if cfg.verbose else None
     setup_seed(seed)
     x0, xs, y0, ys = split_labelled_stream(x_train, y_train, cfg.percent, seed, cfg.stream_limit or None)
+    tag = np.zeros(len(xs), bool)
+    if cfg.shift != "none":   # SPEC §7.2; own RNG (seed + offset), global RNG untouched
+        i0, i_s = split_indices(len(x_train), cfg.percent, seed, cfg.stream_limit or None)
+        x0, y0, xs, ys, tag = build_shift(cfg.shift, data, cfg.dataset, x0, y0, xs, ys, i0, i_s, seed)
+        log(f"[seed {seed}] shift {cfg.shift}: |X0|={len(x0)}, injected rows={int(tag.sum())} (2nd half)")
 
     train_loader = DataLoader(dataset=TensorDataset(x0, y0), batch_size=BS, shuffle=True)
     model = AE(x_train.shape[1]).to(device)
@@ -309,9 +360,16 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
     x0, y0 = x0.to(device), y0.to(device)
     x_pool, x_left, y_pool = x0.clone(), xs.clone().to(device), y0.clone()
     y_left = ys.clone()
+    tag_left = tag.copy()
     st = OnlineState(model=model, x0=x0, y0=y0, x_pool=x_pool, y_pool=y_pool, y_det=y_pool,
                      ckpt_loaded=loaded, sec_initial=sec_initial)
 
+    if cfg.drift:
+        st.drift = DriftMonitor()
+        if cfg.drift_scope == "both":
+            st.drift_all = DriftMonitor()
+    if cfg.anchor_track:
+        st.reservoir = AnchorReservoir(cap=int(0.5 * len(_x0_normal(st))))   # SPEC §4.5
     if cfg.head == "posterior":
         t_p = time.time()
         v0 = embed(model, _x0_normal(st))
@@ -331,9 +389,11 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         if len(x_left) < m:
             xb, yb = x_left.clone(), y_left.clone()
             x_left, y_left = x_left[:0], y_left[:0]
+            tagb, tag_left = tag_left, tag_left[:0]
         else:
             xb, yb = x_left[:m].clone(), y_left[:m].clone()
             x_left, y_left = x_left[m:], y_left[m:]
+            tagb, tag_left = tag_left[:m], tag_left[m:]
 
         if cfg.triage:
             out, head_log, tlog = _triage_round(cfg, st, xb, yb, device)
@@ -366,24 +426,43 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         loader = DataLoader(dataset=TensorDataset(st.x_pool, st.y_pool), batch_size=BS, shuffle=True)
         _train(model, optimizer, criterion, loader, cfg.epoch_1, device, vlog)
 
+        tier_b = tlog.pop("_tier", None)
+        shift_log = {}
+        if cfg.shift != "none":   # injected rows: S1 -> FPR on the mode, S2 -> recall on the family
+            p_np = pred.numpy()
+            shift_log = {"tag_n": int(tagb.sum()),
+                         "tag_pred_attack": float(p_np[tagb].mean()) if tagb.any() else None}
+            if tier_b is not None and tagb.any():
+                ta = tagb & (tier_b == ACCEPT)
+                shift_log["tag_accept_frac"] = float(ta.sum() / tagb.sum())
+                shift_log["tag_accept_acc"] = float((p_np[ta] == yb.numpy()[ta]).mean()) if ta.any() else None
         rec = {"t": t, "n_stream": int(len(xb)), **pl, "flip_n": num_zero,
-               **tlog, "T": None, **head_log, **sig,
-               "D_t": None, "psi_frozen": None, "pool_size": int(len(st.x_pool)),
+               "D_t": None, "psi_frozen": None,
+               **tlog, "T": None, **head_log, **sig, **shift_log,
+               "pool_size": int(len(st.x_pool)),
                "sec": time.time() - t_round}
         st.rounds.append(rec)
         tmsg = ""
         if cfg.triage:
             tf, ap = tlog["tier_frac"], tlog["accept_precision"]
             tmsg = (f" A/Q/R={tf['accept']:.2f}/{tf['quarantine']:.2f}/{tf['review']:.2f}"
-                    f" acc_prec={ap if ap is None else round(ap, 4)} acc_acc={tlog['accept']['acc']}")
+                    f" acc_prec={ap if ap is None else round(ap, 4)}")
+            if st.drift is not None:
+                tmsg += f" D_t={tlog['D_t']:.3f} psi_frozen={tlog['psi_frozen']:.3f} anchors={tlog['anchor_size']}"
+                if "D_t_all" in tlog:
+                    tmsg += f" D_all={tlog['D_t_all']:.3f} psi_frozen_all={tlog['psi_frozen_all']:.3f}"
+        if shift_log.get("tag_n"):
+            tmsg += f" tag_n={shift_log['tag_n']} tag_pred_attack={shift_log['tag_pred_attack']:.3f}"
         log(f"[seed {seed}] round {t}: n={rec['n_stream']} pl_prec={pl['pl_precision']:.4f} "
             f"pl_fpr={pl['pl_fpr']:.4f}{tmsg} pool={rec['pool_size']} {rec['sec']:.1f}s")
         t += 1
     return st
 
 
-def final_eval(cfg: Config, st: OnlineState, x_test, y_test, device, family=None) -> tuple[dict, dict]:
-    """The single end-of-stream test evaluation (SPEC §0.4, §8)."""
+def final_eval(cfg: Config, st: OnlineState, x_test, y_test, device, family=None,
+               mode_mask=None) -> tuple[dict, dict]:
+    """The single end-of-stream test evaluation (SPEC §0.4, §8).
+    mode_mask (S1 only): test normals of the held-out service; their FPR is reported as `mode_fpr`."""
     out, head_log = _predict(cfg, st, x_test.to(device))
     y = np.asarray(y_test.detach().cpu().numpy() if torch.is_tensor(y_test) else y_test).astype(int)
     if cfg.head == "legacy":
@@ -407,5 +486,8 @@ def final_eval(cfg: Config, st: OnlineState, x_test, y_test, device, family=None
     if st.stream_conf:  # pooled stream reliability table (SPEC §6 Phase 2 Done-when)
         fm["stream_reliability"] = cal.reliability_by_conf_decile(
             np.concatenate(st.stream_conf), np.concatenate(st.stream_correct))
+    if mode_mask is not None and mode_mask.any():
+        fm["mode_n"] = int(mode_mask.sum())
+        fm["mode_fpr"] = float(out["pred"].numpy()[mode_mask].mean())
     fm["head"] = {k: v for k, v in head_log.items() if k != "proto_cos_old_new"}
     return fm, out
