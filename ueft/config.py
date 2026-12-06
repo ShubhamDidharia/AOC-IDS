@@ -1,0 +1,103 @@
+"""Config + argparse + ablation presets (SPEC §5).
+
+Every default reproduces online_training.py. Flags for later phases are added with their phase.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+
+
+@dataclass
+class Config:
+    # original online_training.py flags (same defaults)
+    dataset: str = "nsl"
+    epochs: int = 4
+    epoch_1: int = 1
+    percent: float = 0.8
+    flip_percent: float = 0.2
+    sample_interval: int = 2000
+    cuda: str = "0"
+    seeds: list[int] = field(default_factory=lambda: [5009, 5010, 5011, 5012, 5013])
+    # UEFT-IDS flags implemented so far
+    head: str = "legacy"            # SPEC §4.1: legacy (G3/G4) | posterior (C1)
+    prototypes: str = "1"           # SPEC §4.1: '1' | 'auto' (silhouette K selection)
+    proto_ema: float = 0.3          # SPEC §4.1 step 3: centroid EMA weight alpha
+    scaler: str = "per_split"       # SPEC §2 G7
+    shift: str = "none"             # SPEC §7.2; builders arrive in Phase 4
+    # run management
+    arm: str = "A0"
+    tag: str = ""                   # appended to the result filename (e.g. 'flip0.05')
+    stream_limit: int = 0           # 0 = full stream; >0 truncates the stream (smoke runs/tests)
+    ckpt_dir: str = "ckpt"
+    use_ckpt: bool = True
+    out: str = "results"
+    verbose: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# Ablation presets (SPEC §5). Only arms whose components exist are listed.
+PRESETS: dict[str, dict] = {
+    "A0": dict(head="legacy", prototypes="1"),     # AOC-IDS reproduced (flip on)
+    # A1 = posterior head (flip on). Phase 1 FALLBACK (SPEC §6, user decision 2026-12-06): K = 1, because
+    # K = auto raised test FPR on the dev runs (results/PROGRESS.md). K = auto stays available via
+    # `--prototypes auto` (dev results tagged 'kauto'). Later arms built on A1 (A3+) inherit K = 1.
+    "A1": dict(head="posterior", prototypes="1"),
+    # TODO(spec): A2..A6 are added in Phases 3-6.
+}
+
+
+def _parse_seeds(s: str) -> list[int]:
+    out = []
+    for part in s.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-")
+            out += list(range(int(a), int(b) + 1))
+        elif part:
+            out.append(int(part))
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="UEFT-IDS / AOC-IDS online training (SPEC.md)")
+    p.add_argument("--preset", choices=sorted(PRESETS), default=None,
+                   help="ablation arm; explicitly given flags override the preset")
+    p.add_argument("--dataset", choices=["nsl", "unsw"], default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--epoch_1", type=int, default=None)
+    p.add_argument("--percent", type=float, default=None)
+    p.add_argument("--flip_percent", type=float, default=None)
+    p.add_argument("--sample_interval", type=int, default=None)
+    p.add_argument("--cuda", type=str, default=None)
+    p.add_argument("--seeds", type=str, default=None, help="e.g. '5009-5013' or '5009,5011'")
+    p.add_argument("--head", choices=["legacy", "posterior"], default=None)
+    p.add_argument("--prototypes", choices=["1", "auto"], default=None)
+    p.add_argument("--proto_ema", type=float, default=None)
+    p.add_argument("--scaler", choices=["per_split", "train_fit"], default=None)
+    p.add_argument("--shift", choices=["none"], default=None)
+    p.add_argument("--arm", type=str, default=None)
+    p.add_argument("--tag", type=str, default=None)
+    p.add_argument("--stream_limit", type=int, default=None)
+    p.add_argument("--ckpt_dir", type=str, default=None)
+    p.add_argument("--no_ckpt", dest="use_ckpt", action="store_const", const=False, default=None)
+    p.add_argument("--out", type=str, default=None)
+    p.add_argument("--verbose", action="store_const", const=True, default=None)
+    return p
+
+
+def parse_config(argv=None) -> Config:
+    args = vars(build_parser().parse_args(argv))
+    preset = args.pop("preset")
+    cfg = Config()
+    if preset:
+        for k, v in PRESETS[preset].items():
+            setattr(cfg, k, v)
+        cfg.arm = preset
+    for k, v in args.items():
+        if v is None:
+            continue
+        setattr(cfg, k, _parse_seeds(v) if k == "seeds" else v)
+    return cfg

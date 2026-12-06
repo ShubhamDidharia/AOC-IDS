@@ -1,0 +1,61 @@
+"""Single entry point (SPEC §3, §5).
+
+Examples
+  python run.py --preset A0 --dataset nsl
+  python run.py --preset A0 --dataset unsw --epochs 800 --flip_percent 0.05 --sample_interval 2784
+  python run.py --preset A0 --dataset nsl --seeds 5009 --stream_limit 6000   # smoke run
+"""
+from __future__ import annotations
+
+import time
+import warnings
+from pathlib import Path
+
+import torch
+
+from ueft.config import parse_config
+from ueft.data import load_dataset
+from ueft.loop import final_eval, online_phase
+from ueft.metrics import git_hash, write_json
+
+warnings.filterwarnings("ignore")
+
+
+def result_path(cfg, seed) -> Path:
+    name = f"{cfg.arm}_{cfg.dataset}_{seed}"
+    if cfg.shift != "none":
+        name += f"_{cfg.shift}"
+    if cfg.tag:
+        name += f"_{cfg.tag}"
+    if cfg.stream_limit:
+        name += f"_smoke{cfg.stream_limit}"
+    return Path(cfg.out) / f"{name}.json"
+
+
+def run_one(cfg, data, seed, device, log=print) -> dict:
+    t0 = time.time()
+    st = online_phase(cfg, data.x_train, data.y_train, seed, device, log=log,
+                      feature_names=data.feature_names)
+    final, _ = final_eval(cfg, st, data.x_test, data.y_test, device, data.test_family)
+    final["sec_total"] = time.time() - t0
+    final["sec_initial"] = st.sec_initial
+    final["ckpt_loaded"] = st.ckpt_loaded
+    res = {"config": {**cfg.to_dict(), "seed": seed, "device": str(device)},
+           "git": git_hash(), "prototypes_init": st.proto_info or None,
+           "rounds": st.rounds, "final": final}
+    write_json(result_path(cfg, seed), res)
+    log(f"[seed {seed}] TEST acc={final['acc']:.4f} f1={final['f1']:.4f} fpr={final['fpr']:.4f} "
+        f"auroc={final['auroc']:.4f} ece={final['ece']:.4f} -> {result_path(cfg, seed)}")
+    return res
+
+
+def main(argv=None):
+    cfg = parse_config(argv)
+    device = torch.device(f"cuda:{cfg.cuda}" if torch.cuda.is_available() else "cpu")
+    data = load_dataset(cfg.dataset, cfg.scaler)
+    for seed in cfg.seeds:
+        run_one(cfg, data, seed, device)
+
+
+if __name__ == "__main__":
+    main()

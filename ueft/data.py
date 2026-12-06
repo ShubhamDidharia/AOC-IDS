@@ -1,0 +1,89 @@
+"""Data loading and splitting, identical to online_training.py / utils.SplitData (SPEC §2 G1, G7)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+
+ROOT = Path(__file__).resolve().parent.parent
+
+FILES = {
+    "nsl": ("NSL_pre_data/PKDDTrain+.csv", "NSL_pre_data/PKDDTest+.csv"),
+    "unsw": ("UNSW_pre_data/UNSWTrain.csv", "UNSW_pre_data/UNSWTest.csv"),
+}
+
+
+@dataclass
+class Dataset:
+    x_train: torch.Tensor          # float32, scaled
+    y_train: torch.Tensor          # long, 1 = attack
+    x_test: torch.Tensor
+    y_test: torch.Tensor
+    test_family: np.ndarray | None  # NSL labels5 of the test file (per-family recall only)
+    feature_names: list[str]
+
+
+def _split_xy(df: pd.DataFrame, dataset: str):
+    """Same label/feature extraction as utils.SplitData.transform."""
+    if dataset == "nsl":
+        y = df["labels2"]
+        X_ = df.drop(["labels5", "labels2"], axis=1)
+        y = (y != "normal")
+        y_ = np.asarray(y).astype("float32")
+    elif dataset == "unsw":
+        y_ = df["label"].to_numpy(dtype=np.int64)
+        X_ = df.drop("label", axis=1)
+    else:
+        raise ValueError("--dataset must be either 'nsl' or 'unsw'")
+    return X_, y_
+
+
+def load_dataset(dataset: str, scaler: str = "per_split", root: Path = ROOT) -> Dataset:
+    """Load train/test CSVs.
+
+    scaler='per_split' reproduces the original quirk (a MinMaxScaler fit on each file, SPEC §2 G7).
+    scaler='train_fit' fits on the train file and applies it to the test file (side note only).
+    """
+    train_path, test_path = (Path(root) / p for p in FILES[dataset])
+    train_df = pd.read_csv(train_path)
+    test_df = pd.read_csv(test_path)
+
+    Xtr, ytr = _split_xy(train_df, dataset)
+    Xte, yte = _split_xy(test_df, dataset)
+    if scaler == "per_split":
+        xtr = MinMaxScaler().fit(Xtr).transform(Xtr)
+        xte = MinMaxScaler().fit(Xte).transform(Xte)
+    elif scaler == "train_fit":
+        sc = MinMaxScaler().fit(Xtr)
+        xtr = sc.transform(Xtr)
+        xte = sc.transform(Xte)  # not clipped: test values may fall outside [0, 1]
+    else:
+        raise ValueError(f"unknown scaler {scaler}")
+
+    fam = test_df["labels5"].to_numpy() if dataset == "nsl" else None
+    return Dataset(
+        x_train=torch.from_numpy(xtr.astype(np.float32)),
+        y_train=torch.from_numpy(ytr).long(),
+        x_test=torch.from_numpy(xte.astype(np.float32)),
+        y_test=torch.from_numpy(yte).long(),
+        test_family=fam,
+        feature_names=list(Xtr.columns),
+    )
+
+
+def split_labelled_stream(x, y, percent: float, seed: int, stream_limit: int | None = None):
+    """X0 (labelled 1-percent) and the unlabelled stream (percent), exactly as the original (G1).
+
+    stream_limit truncates the stream AFTER the split (no RNG use), for smoke runs / tests.
+    """
+    x0, xs, y0, ys = train_test_split(x, y, test_size=percent, random_state=seed)
+    if stream_limit:
+        xs, ys = xs[:stream_limit], ys[:stream_limit]
+    return x0, xs, y0, ys
+
+# TODO(spec): shift-stream builders S1/S2 (SPEC §7.2) belong to Phase 4.
