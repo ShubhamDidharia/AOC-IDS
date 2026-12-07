@@ -21,6 +21,14 @@ Two jobs that would train the same initial checkpoint (same dataset, seed, epoch
 Time budget: no job is started if it is not expected to finish before `budget_h`; at `hard_stop_h` running jobs
 are killed (their results are simply missing and are redone next session).
 
+Crash safety: after every finished run (at most once a minute) everything needed to resume - results/, ckpt/,
+runner_state.json - is written atomically to the `snapshot` zip. With `push_dataset` (and Kaggle API credentials in
+the environment) that zip is also uploaded as a new version of a private Kaggle Dataset every `push_every_min`
+minutes and at the end, so it survives even a reset of the whole session. Add that dataset as input to resume.
+
+CLI: `python scripts/kaggle_runner.py --settings settings.json` (any Settings field) - the notebook starts it as a
+detached process, so a kernel restart does not stop the runs; `runner.pid` marks a live runner.
+
 The UNSW epochs choice (G9) uses TEST accuracy/F1 versus the paper — it is a reproduction choice for the baseline
 that the spec prescribes, not tuning of the method (the method's hyperparameters come from the grid, stream only).
 """
@@ -45,10 +53,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 PAPER = {"nsl": {"acc": 88.90, "f1": 90.81}, "unsw": {"acc": 89.19, "f1": 90.14}}
 UNSW_FLAGS = ["--flip_percent", "0.05", "--sample_interval", "2784"]          # README command (G9)
 FULL_STREAM = {"nsl": 100_779, "unsw": 140_273}                               # rows in the unlabelled stream
-EST_SEC = {"nsl": 600.0, "unsw": 1200.0}        # first guess, seconds per full-stream run (refined as runs finish)
+EST_SEC = {"nsl": 480.0, "unsw": 3000.0}        # first guess, seconds per full-stream run (refined as runs finish)
 ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
 DEFAULT_PHASES = [p for p in ALL_PHASES if p != "baseline"]
 STATE_FILE = "runner_state.json"
+PID_FILE = "runner.pid"
 
 
 @dataclass
@@ -70,10 +79,13 @@ class Settings:
     n_parallel: int = 4
     threads: int = 1
     gpus: list = field(default_factory=list)    # usable GPU indices as strings; [] = CPU
-    budget_h: float = 4.0
-    hard_stop_h: float = 4.6
+    budget_h: float = 11.0                  # safety net for Kaggle's 12 h session limit only: the default plan
+    hard_stop_h: float = 11.5               # finishes by itself in ~3.2-3.5 h (estimate in results/REPRO.md)
     stream_limit: int = 0                   # >0 only for quick tests of the pipeline itself
     out: str = "results"
+    snapshot: str = ""                      # zip refreshed after finished runs ("" = off)
+    push_dataset: str = ""                  # "user/slug" of a private Kaggle Dataset to upload the snapshot to
+    push_every_min: float = 20.0
 
 
 @dataclass
@@ -275,6 +287,44 @@ def load_grid_flags(S: Settings, log=print) -> list:
     return list(w["flags"])
 
 
+# ---------------------------------------------------------------------------------------------- crash safety
+def write_snapshot(S: Settings, path) -> Path:
+    """Atomically write results/ + ckpt/ + runner_state.json to `path` (a valid resume input, see the notebook)."""
+    import zipfile
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    res = _abs(S.out)
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        for base, arc in ((res, "results"), (ROOT / "ckpt", "ckpt")):
+            if base.is_dir():
+                for f in sorted(base.rglob("*")):
+                    if f.is_file() and not f.name.endswith(".tmp"):
+                        zf.write(f, f"{arc}/{f.relative_to(base).as_posix()}")
+        if (ROOT / STATE_FILE).exists():
+            zf.write(ROOT / STATE_FILE, STATE_FILE)
+    os.replace(tmp, path)
+    return path
+
+
+def push_snapshot(S: Settings, zip_path: Path, logdir: Path, msg: str):
+    """Upload the snapshot as a new version of a private Kaggle Dataset (create it the first time). Non-blocking."""
+    stage = zip_path.parent / "ueft_push"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    shutil.copy2(zip_path, stage / zip_path.name)         # upload a frozen copy, the snapshot keeps changing
+    title = S.push_dataset.split("/")[-1]
+    (stage / "dataset-metadata.json").write_text(json.dumps({"title": title, "id": S.push_dataset,
+                                                             "licenses": [{"name": "other"}]}), encoding="utf-8")
+    cmd = (f'kaggle datasets version -p "{stage}" -m "{msg}" -q 2>&1 || '
+           f'kaggle datasets create -p "{stage}" -q 2>&1')
+    fh = open(logdir / "push.log", "a", encoding="utf-8")
+    fh.write(f"\n--- {time.strftime('%H:%M:%S')} {msg}\n")
+    fh.flush()
+    return subprocess.Popen(["bash", "-c", cmd], stdout=fh, stderr=subprocess.STDOUT)
+
+
 # ---------------------------------------------------------------------------------------------- scheduler
 class Runner:
     def __init__(self, S: Settings, log=print):
@@ -288,6 +338,9 @@ class Runner:
         self.logdir.mkdir(parents=True, exist_ok=True)
         self.stopped = False
         self.retry: list = []
+        self.last_snap = 0.0
+        self.last_push = time.time()            # first upload after push_every_min (or at the end)
+        self.push_proc = None
 
     def elapsed(self) -> float:
         return time.time() - self.t0
@@ -420,6 +473,35 @@ class Runner:
         if extra:
             st.update(extra)
         (ROOT / STATE_FILE).write_text(json.dumps(st, indent=1, default=str), encoding="utf-8")
+        self.secure()
+
+    def secure(self, force: bool = False):
+        """Refresh the snapshot zip (≤ 1/min unless forced) and upload it every push_every_min (or when forced)."""
+        S = self.S
+        if not S.snapshot or (not force and time.time() - self.last_snap < 60):
+            return
+        try:
+            zp = write_snapshot(S, S.snapshot)
+            self.last_snap = time.time()
+        except Exception as e:                                   # never let a backup problem stop the runs
+            self.log(f"[{self._clock()}] snapshot failed: {e}")
+            return
+        due = force or time.time() - self.last_push >= S.push_every_min * 60
+        if S.push_dataset and due and (self.push_proc is None or self.push_proc.poll() is not None):
+            try:
+                self.push_proc = push_snapshot(S, zp, self.logdir, f"{len(self.stats['done'])} runs done")
+                self.last_push = time.time()
+                self.log(f"[{self._clock()}] uploading snapshot to dataset {S.push_dataset} (log: push.log)")
+            except Exception as e:
+                self.log(f"[{self._clock()}] upload failed to start: {e}")
+
+    def wait_push(self, timeout_s: float = 300):
+        if self.push_proc is not None:
+            try:
+                rc = self.push_proc.wait(timeout=timeout_s)
+                self.log(f"[{self._clock()}] snapshot upload {'finished' if rc == 0 else f'FAILED (exit {rc}, see push.log)'}")
+            except subprocess.TimeoutExpired:
+                self.log(f"[{self._clock()}] snapshot upload still running after {timeout_s / 60:.0f} min")
 
 
 def run_all(S: Settings, log=print) -> dict:
@@ -461,11 +543,19 @@ def run_all(S: Settings, log=print) -> dict:
         if R.running:
             R.kill_all("runner interrupted")
         R.save_state({"unsw_epochs": st["unsw_epochs"], "grid_flags": st["grid_flags"]})
+        if S.snapshot:
+            if R.push_proc is not None and R.push_proc.poll() is None:
+                R.push_proc.kill()                              # superseded by the final upload
+                R.push_proc.wait()
+            R.secure(force=True)
+            R.wait_push()
+            R.log(f"snapshot: {S.snapshot}")
     s = R.stats
     log(f"\nrunner finished after {R.elapsed() / 3600:.2f} h: {len(s['done'])} done, {s['skipped']} already there, "
         f"{len(s['failed'])} failed, {len(s['deferred'])} deferred, {len(s['killed'])} killed")
     if s["deferred"] or s["killed"]:
-        log("NOT COMPLETE: attach this notebook's output as input to a new session and run again (finished runs are kept).")
+        log("NOT COMPLETE: start a new session with the snapshot (or this notebook's output) as input and run again "
+            "(finished runs are kept).")
     return s
 
 
@@ -484,11 +574,25 @@ def main(argv=None):
     ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--gpus", default="", help="e.g. '0,1'; empty = CPU")
-    ap.add_argument("--budget_h", type=float, default=4.0)
-    ap.add_argument("--hard_stop_h", type=float, default=4.6)
+    ap.add_argument("--budget_h", type=float, default=11.0)
+    ap.add_argument("--hard_stop_h", type=float, default=11.5)
     ap.add_argument("--stream_limit", type=int, default=0)
     ap.add_argument("--out", default="results")
+    ap.add_argument("--settings", default="", help="JSON file with Settings fields; replaces all other options")
     a = ap.parse_args(argv)
+    pid = ROOT / PID_FILE
+    pid.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        if a.settings:
+            S = Settings(**json.loads(Path(a.settings).read_text(encoding="utf-8")))
+            return 1 if run_all(S)["failed"] else 0
+        return _main_args(a)
+    finally:
+        if pid.exists() and pid.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid.unlink()
+
+
+def _main_args(a) -> int:
     S = Settings(seeds=[int(s) for s in a.seeds.split(",")], phases=a.phases.split(","),
                  aux_seeds=[int(s) for s in a.aux_seeds.split(",")], dev_seeds=[int(s) for s in a.dev_seeds.split(",")],
                  run_original={"nsl": not a.no_original, "unsw": not a.no_original},

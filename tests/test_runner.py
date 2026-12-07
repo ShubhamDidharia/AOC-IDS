@@ -87,3 +87,37 @@ def test_scheduler_checkpoint_exclusive_and_budget(tmp_path, monkeypatch):
     R2.rate[("run", "nsl", "full")] = [60.0]
     R2.execute([_dummy("c1", None, 0.1, tmp_path)])
     assert R2.stats["deferred"] == ["c1"] and not R2.stats["done"] and R2.stopped
+
+
+def test_snapshot_and_push_throttle(tmp_path, monkeypatch):
+    """After finished runs the snapshot zip holds results/, ckpt/ and the state; uploads are throttled."""
+    import zipfile
+    out = tmp_path / "res"
+    (out / "grid").mkdir(parents=True)
+    (out / "A0_nsl_5009.json").write_text("{}")
+    (out / "grid" / "A5_x.json").write_text("{}")
+    S = kr.Settings(out=str(out), snapshot=str(tmp_path / "snap.zip"), push_dataset="me/ueft-results",
+                    push_every_min=30)
+    pushes = []
+    monkeypatch.setattr(kr, "push_snapshot", lambda S, zp, logdir, msg: pushes.append(msg) or None)
+    monkeypatch.setattr(kr, "ROOT", tmp_path)                    # state file + ckpt/ are read from ROOT
+    (tmp_path / "ckpt").mkdir()
+    (tmp_path / "ckpt" / "nsl_5009_e4.pt").write_bytes(b"x")
+    R = kr.Runner(S, log=lambda *a: None)
+    R.save_state()                                               # first save: snapshot written, no upload yet
+    names = set(zipfile.ZipFile(S.snapshot).namelist())
+    assert {"results/A0_nsl_5009.json", "results/grid/A5_x.json", "ckpt/nsl_5009_e4.pt", "runner_state.json"} <= names
+    (out / "A3_nsl_5009.json").write_text("{}")
+    R.save_state()                                               # < 60 s later: not rewritten
+    assert "results/A3_nsl_5009.json" not in zipfile.ZipFile(S.snapshot).namelist() and not pushes
+    R.secure(force=True)                                         # end of run: forced snapshot + upload
+    assert "results/A3_nsl_5009.json" in zipfile.ZipFile(S.snapshot).namelist() and len(pushes) == 1
+
+
+def test_settings_file_roundtrip(tmp_path):
+    """The notebook passes Settings as JSON (lists for tuples); every field must survive."""
+    import json
+    S = kr.Settings(gpus=["0", "1"], snapshot="/x/s.zip", push_dataset="me/d")
+    d = json.loads(json.dumps({k: (list(v) if isinstance(v, tuple) else v) for k, v in S.__dict__.items()}))
+    S2 = kr.Settings(**d)
+    assert S2.snapshot == "/x/s.zip" and list(S2.grid_seeds) == [101, 102] and S2.n_parallel == 4

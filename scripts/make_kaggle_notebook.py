@@ -35,17 +35,17 @@ This notebook runs the whole final experiment of the project (SPEC §6 Phase 7) 
 **How to run it**
 1. **Code.** Either upload `kaggle/ueft_ids_code.zip` (made by `python scripts/make_kaggle_bundle.py`) as a Kaggle Dataset and add it with *Add Input*, or switch *Internet* on so that the notebook clones `GIT_URL` below.
 2. **Accelerator:** *Settings → Accelerator → GPU T4 x2*. Avoid P100: recent PyTorch builds on Kaggle no longer support it. If no GPU works, the notebook runs on CPU, which is slower but still works.
-3. **Run it in the background:** *Save Version → Save & Run All (Commit)*. A session may run for at most 12 h. The runner stops starting new work at `BUDGET_HOURS` and saves everything to the output.
-4. **If the summary says *NOT COMPLETE*:** open the notebook again, use *Add Input → Your Work → this notebook's output*, and *Save & Run All* again. Finished runs are found and skipped, so each session continues where the previous one stopped.
-5. **Results** are at the bottom: the headline table, the full tables, and the plots. Download everything as `ueft_results.zip` from the Output tab.
+3. **Backup (strongly recommended for interactive runs):** *Add-ons → Secrets* → add `KAGGLE_USERNAME` and `KAGGLE_KEY` (from kaggle.com → Settings → API → Create New Token) and tick both for this notebook. The runner then uploads everything finished to a **private** dataset `<you>/ueft-results` every 20 min and at the end, so nothing is lost even if the session is reset.
+4. **Run:** either *Run All* interactively or *Save Version → Save & Run All (Commit)*. The runs execute in a separate process: a kernel restart does not stop them. After a kernel restart, run cells 1–3 again and then cell 6, which re-attaches to the running process instead of starting a new one.
+5. **Crash safety:** after every finished run, `/kaggle/working/ueft_resume.zip` is refreshed (results + saved models + state). To resume in a new session, add the `ueft-results` dataset (or that zip uploaded as a dataset, or this notebook's output) with *Add Input* and run again: finished runs are skipped.
+6. **Results** are at the bottom: the headline table, the full tables, and the plots, all inside `ueft_results.zip`.
 
-Rough cost: ~140 runs, about **4 h** on GPU T4 x2 with 4 parallel workers (per-run times are printed as runs finish). Runs are queued by importance, so the headline numbers (A0 / A3 / A5, 5 seeds, both datasets) come first; whatever does not fit `BUDGET_HOURS` is deferred, never lost: the output is saved either way.
+Rough cost: ~140 runs on GPU T4 x2 with 4 parallel workers. **about 3.5 h in total** (estimated from the measured per-run times of the 2026-12-06 Kaggle run; nothing is cut off, the plan is sized to fit) (per-run times are printed as runs finish). Runs are queued by importance, so the headline numbers (A0 / A3 / A5, 5 seeds, both datasets) come first; whatever does not fit `BUDGET_HOURS` is deferred, never lost: the output is saved either way.
 """)
 
 md("## 1. Settings")
 code(r"""
 import os, sys, time, json, shutil, subprocess, glob, zipfile
-NB_T0 = time.time()
 
 GIT_URL       = "https://github.com/ShubhamDidharia/AOC-IDS.git"   # used only if no uploaded code dataset is found
 GIT_BRANCH    = "main"
@@ -60,9 +60,11 @@ INCLUDE_A2    = False      # A2 has the same flags as A3 after the Phase 1 K = 1
 SHIFT_ARMS    = ["A0", "A3", "A4"]
 N_PARALLEL    = max(1, min(4, os.cpu_count() or 2))   # worker processes (Kaggle GPU sessions have 4 vCPUs)
 THREADS       = 1          # BLAS/OpenMP threads per worker
-BUDGET_HOURS  = 4.2        # from the start of this notebook: no new run starts if it would end after this
-HARD_STOP_H   = 4.8        # running jobs are killed here; the report and the zip are built either way
+BUDGET_HOURS  = 11.0       # safety net for Kaggle's 12 h limit only; the plan below finishes by itself in ~3.5 h
+HARD_STOP_H   = 11.5
 RUN_TESTS     = True       # pytest -q (about 1-2 min) before the runs
+PUSH_DATASET  = "auto"     # "auto" = <your username>/ueft-results if the Kaggle API secrets are set; "" = no upload
+PUSH_EVERY_MIN = 20
 STREAM_LIMIT  = 0          # 0 = full streams (the real experiment). >0 only to test this notebook quickly.
 
 ON_KAGGLE = os.path.isdir("/kaggle/working")
@@ -74,7 +76,13 @@ if os.environ.get("UEFT_LOCAL_TEST"):        # used only to test this notebook o
 else:
     UNSW_EPOCH_OPTIONS = (800, 300)
 REPO = os.path.join(WORK, "AOC-IDS")
-print("working dir:", WORK, "| Kaggle:", ON_KAGGLE)
+SNAPSHOT = os.path.join(WORK, "ueft_resume.zip")   # refreshed after every finished run
+os.makedirs(WORK, exist_ok=True)
+_t0 = os.path.join(WORK, ".nb_t0")                 # the time budget counts from the FIRST run of this cell
+if not os.path.exists(_t0):
+    open(_t0, "w").write(str(time.time()))
+NB_T0 = float(open(_t0).read())
+print("working dir:", WORK, "| Kaggle:", ON_KAGGLE, f"| session clock: {(time.time() - NB_T0) / 3600:.2f} h")
 """)
 
 md("## 2. Get the code (uploaded dataset → else git clone)")
@@ -135,11 +143,51 @@ if not GPUS:
 print("CPUs:", os.cpu_count(), "| workers:", N_PARALLEL, "| GPUs used:", GPUS or "none")
 """)
 
-md("## 4. Resume: bring in results from an earlier session (if its output was added as input)")
+md("## 3b. Off-machine backup (Kaggle API secrets)")
 code(r"""
+PUSH = ""
+if PUSH_DATASET and ON_KAGGLE:
+    try:
+        from kaggle_secrets import UserSecretsClient
+        sec = UserSecretsClient()
+        os.environ["KAGGLE_USERNAME"] = sec.get_secret("KAGGLE_USERNAME")
+        os.environ["KAGGLE_KEY"] = sec.get_secret("KAGGLE_KEY")
+        PUSH = PUSH_DATASET if PUSH_DATASET != "auto" else f"{os.environ['KAGGLE_USERNAME']}/ueft-results"
+        r = subprocess.run(["kaggle", "datasets", "list", "--mine", "-s", "ueft-results"], capture_output=True, text=True)
+        if r.returncode != 0:
+            print("Kaggle API check failed -> no upload:", (r.stdout + r.stderr)[-500:])
+            PUSH = ""
+    except Exception as e:
+        print("no Kaggle API secrets -> no off-machine upload (", type(e).__name__, ")")
+print("backup:", f"private dataset {PUSH}, every {PUSH_EVERY_MIN} min + at the end" if PUSH else "local zip only",
+      "| local zip:", SNAPSHOT)
+""")
+
+md("## 4. Resume: bring in results from an earlier session (dataset, uploaded zip, or earlier output added as input)")
+code(r"""
+def _extract_zips():
+    # snapshot zips (ueft_resume.zip / ueft_results.zip) attached as input, or left in WORK by this session
+    dirs = []
+    zips = glob.glob("/kaggle/input/**/*.zip", recursive=True) + ([SNAPSHOT] if os.path.exists(SNAPSHOT) else [])
+    for i, z in enumerate(zips):
+        try:
+            with zipfile.ZipFile(z) as zf:
+                names = zf.namelist()
+                if not any(n.endswith("runner_state.json") for n in names) or not any(n.startswith("results/") for n in names):
+                    continue
+                d = os.path.join(WORK, "_resume", str(i))
+                zf.extractall(d)
+                dirs.append(d)
+                print("snapshot zip:", z)
+        except zipfile.BadZipFile:
+            print("skipping damaged zip:", z)
+    return dirs
+
 def resume_from_inputs():
     n = 0
-    for state in glob.glob("/kaggle/input/**/runner_state.json", recursive=True):
+    states = glob.glob("/kaggle/input/**/runner_state.json", recursive=True)
+    states += [s for d in _extract_zips() for s in glob.glob(os.path.join(d, "**", "runner_state.json"), recursive=True)]
+    for state in states:
         prev = os.path.dirname(state)
         if os.path.basename(prev) == "results" and not os.path.isdir(os.path.join(prev, "results")):
             prev = os.path.dirname(prev)          # ueft_results.zip layout: results/runner_state.json
@@ -154,7 +202,7 @@ def resume_from_inputs():
         print("resumed from", prev)
     return n
 
-print("files copied from earlier sessions:", resume_from_inputs() if ON_KAGGLE else 0)
+print("files copied from earlier sessions:", resume_from_inputs() if ON_KAGGLE or os.path.exists(SNAPSHOT) else 0)
 print("result files present:", len(glob.glob("results/*.json")), "| checkpoints:", len(glob.glob("ckpt/*.pt")))
 """)
 
@@ -184,16 +232,66 @@ Phases (each run = one seed; finished runs are skipped):
 
 The grid runs first (its winner feeds every later run); everything after it is one queue in the order above.
 
-Progress is printed live: one line per run that starts or finishes, plus a heartbeat every 10 minutes. Logs: `results/logs_runner/`.
+The runner is a separate process (log: `/kaggle/working/runner.log`). This cell starts it, or re-attaches if it is already running, and prints its progress live: one line per run that starts or finishes, plus a heartbeat every 10 minutes. Stopping this cell does **not** stop the runs; run the cell again to watch. Per-run logs: `results/logs_runner/`.
 """)
 code(r"""
 import kaggle_runner as kr
-S = kr.Settings(seeds=SEEDS, aux_seeds=AUX_SEEDS, dev_seeds=DEV_SEEDS, phases=PHASES, run_original=RUN_ORIGINAL, unsw_epochs=UNSW_EPOCHS,
-                unsw_epoch_options=UNSW_EPOCH_OPTIONS, grid_limit=GRID_LIMIT, include_a2=INCLUDE_A2,
-                shift_arms=tuple(SHIFT_ARMS), n_parallel=N_PARALLEL, threads=THREADS, gpus=GPUS,
-                budget_h=BUDGET_HOURS - (time.time() - NB_T0) / 3600,
-                hard_stop_h=HARD_STOP_H - (time.time() - NB_T0) / 3600, stream_limit=STREAM_LIMIT)
-STATS = kr.run_all(S)
+LOG = os.path.join(WORK, "runner.log")
+
+def _alive(pid):
+    if "proc" in globals() and proc.pid == pid:
+        return proc.poll() is None                   # started from this kernel: also reaps it when it ends
+    if os.name == "nt":                              # (local tests only; os.kill(pid, 0) would kill it on Windows)
+        return str(pid) in subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+    try:
+        return open(f"/proc/{pid}/stat").read().split(") ")[1][0] not in "ZX"   # a zombie has finished
+    except Exception:
+        return False
+
+def runner_pid():
+    try:
+        pid = int(open(os.path.join(REPO, kr.PID_FILE)).read())
+    except Exception:
+        return None
+    return pid if _alive(pid) else None
+
+pid = runner_pid()
+if pid:
+    print(f"runner already running (pid {pid}) -> attaching")
+else:
+    settings = dict(seeds=SEEDS, aux_seeds=AUX_SEEDS, dev_seeds=DEV_SEEDS, phases=PHASES, run_original=RUN_ORIGINAL,
+                    unsw_epochs=UNSW_EPOCHS, unsw_epoch_options=list(UNSW_EPOCH_OPTIONS), grid_limit=GRID_LIMIT,
+                    include_a2=INCLUDE_A2, shift_arms=list(SHIFT_ARMS), n_parallel=N_PARALLEL, threads=THREADS,
+                    gpus=GPUS, budget_h=BUDGET_HOURS - (time.time() - NB_T0) / 3600,
+                    hard_stop_h=HARD_STOP_H - (time.time() - NB_T0) / 3600, stream_limit=STREAM_LIMIT,
+                    snapshot=SNAPSHOT, push_dataset=PUSH, push_every_min=PUSH_EVERY_MIN)
+    json.dump(settings, open("runner_settings.json", "w"), indent=1)
+    with open(LOG, "a") as fh:
+        proc = subprocess.Popen([sys.executable, "-u", "scripts/kaggle_runner.py", "--settings", "runner_settings.json"],
+                                cwd=REPO, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
+                                env={**os.environ, "PYTHONUTF8": "1"})
+    for _ in range(20):                              # wait for the pid file
+        if runner_pid():
+            break
+        time.sleep(0.5)
+    print(f"runner started (pid {proc.pid}), log {LOG}")
+
+pos = 0
+try:
+    while True:
+        if os.path.exists(LOG):
+            with open(LOG, encoding="utf-8", errors="replace") as fh:
+                fh.seek(pos)
+                new = fh.read()
+                pos = fh.tell()
+            if new:
+                print(new, end="", flush=True)
+        if not runner_pid():
+            break
+        time.sleep(15)
+    print("\nrunner process finished")
+except KeyboardInterrupt:
+    print("\nstopped watching - the runs continue in the background. Run this cell again to re-attach.")
 """)
 
 md("## 7. Build the tables and plots")
@@ -243,6 +341,8 @@ for f, cap in captions.items():
 
 md("## 11. Run status and download")
 code(r"""
+if runner_pid():
+    print("WARNING: the runner is still running - these results are partial. Re-run cell 6 to wait for it.")
 st = json.load(open("runner_state.json", encoding="utf-8"))
 print(f"this session: {len(st['done'])} runs done, {st['skipped']} already there, {len(st['failed'])} failed, "
       f"{len(st['deferred'])} deferred, {len(st['killed'])} killed")
@@ -250,17 +350,11 @@ print("measured minutes per full-stream run:", {k: round(v / 60, 1) for k, v in 
 if st["failed"]:
     print("FAILED (see results/logs_runner/<name>.log):", st["failed"])
 if st["deferred"] or st["killed"] or st["failed"]:
-    print("\nNOT COMPLETE -> start a new session with this notebook's output added as input (finished runs are kept;"
-          " failed ones are tried again). Read the failed logs first.")
+    print("\nNOT COMPLETE -> start a new session with the ueft-results dataset (or ueft_resume.zip / this notebook's"
+          " output) added as input; finished runs are kept, failed ones are tried again. Read the failed logs first.")
 else:
     print("\nCOMPLETE: every requested run has a result file.")
-shutil.copy2("runner_state.json", os.path.join(REPO, "results", "runner_state.json"))
-archive = os.path.join(WORK, "ueft_results.zip")   # results/ + ckpt/: also a valid resume input
-with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-    for sub in ("results", "ckpt"):
-        for f in glob.glob(os.path.join(REPO, sub, "**", "*"), recursive=True):
-            if os.path.isfile(f):
-                zf.write(f, os.path.relpath(f, REPO))
+archive = str(kr.write_snapshot(kr.Settings(), os.path.join(WORK, "ueft_results.zip")))   # also a valid resume input
 print("results archive:", archive, f"({os.path.getsize(archive) / 1e6:.1f} MB)")
 display(FileLink(os.path.relpath(archive, os.getcwd())))
 """)

@@ -345,6 +345,14 @@ Loose ends from Phases 0–7 fixed; everything below is ready for the full runs.
 - **Scheduler:**
   - Only the grid is a barrier. All later phases form one priority queue, so workers no longer idle at phase tails.
   - 4 workers instead of 3.
-  - Budget 4.2 h, hard stop 4.8 h. Deferred runs are listed by name.
+  - The plan is sized to finish by itself in ~3.2–3.5 h. The estimate is calibrated on the 2026-12-06 log: 761 worker-min with 4 workers. The 11/11.5 h budget is only a safety net for Kaggle's 12 h limit.
 - **Report:** the "original code" column is shown only when that run exists.
 - **Tests:** `test_default_plan_size` pins the job counts.
+
+## Crash-safe Kaggle runs (2026-12-07)
+- **Snapshots:** after every finished run (at most once a minute) and at the end, the runner atomically rewrites `/kaggle/working/ueft_resume.zip`. It holds `results/`, `ckpt/` and `runner_state.json`.
+- **Off-machine backup:** if the Kaggle API secrets are set, the same zip is uploaded as a new version of a **private** dataset `<user>/ueft-results`. This happens every 20 min and at the end, in a non-blocking subprocess, and the run waits for the last upload. This is the only protection against a full session reset (what lost the 7 h run).
+- **Detached runner:** the runner runs as its own process (`--settings runner_settings.json`, `runner.pid`), so kernel restarts and browser disconnects do not stop it. Cell 6 starts it or re-attaches, and tails `runner.log`. Stopping the cell does not stop the runs.
+- **Session clock:** the time budget is kept in `/kaggle/working/.nb_t0`, so re-running the settings cell does not reset it.
+- **Resume:** the resume cell also extracts snapshot zips found in the inputs, or left in `/kaggle/working`.
+- **Tests:** new tests cover the snapshot contents, the upload throttle, and the settings-file round trip.
