@@ -40,7 +40,9 @@ This notebook runs the whole final experiment of the project (SPEC §6 Phase 7) 
 5. **Crash safety:** after every finished run, `/kaggle/working/ueft_resume.zip` is refreshed (results + saved models + state). To resume in a new session, add the `ueft-results` dataset (or that zip uploaded as a dataset, or this notebook's output) with *Add Input* and run again: finished runs are skipped.
 6. **Results** are at the bottom: the headline table, the full tables, and the plots, all inside `ueft_results.zip`.
 
-Rough cost: ~140 runs on GPU T4 x2 with 4 parallel workers. **about 3.5 h in total** (estimated from the measured per-run times of the 2026-12-06 Kaggle run; nothing is cut off, the plan is sized to fit) (per-run times are printed as runs finish). Runs are queued by importance, so the headline numbers (A0 / A3 / A5, 5 seeds, both datasets) come first; whatever does not fit `BUDGET_HOURS` is deferred, never lost: the output is saved either way.
+**Run 3 (this version): UNSW-NB15 only, UEFT-IDS with the probe decision head.** Run 2 showed that every 1-D two-Gaussian decision (the SPEC head and AOC-IDS's own) puts the boundary in the wrong place: the normal scores are a narrow spike with a long tail (on UNSW the SPEC head labelled half the normal test traffic as attack). Run 3 replaces it with a logistic probe per branch, fit every round on the labelled X0, with its threshold set by a false-positive budget on the X0 normals (`ueft/config.py` `PROBE`, chosen by a pre-registered rule on stream labels only; see `results/PROGRESS.md`).
+**Required input:** the results of run 2: the `ueft-results` dataset, or `ueft_results.zip` uploaded as a dataset, added with *Add Input*. Cell 4 imports from it only what the UEFT changes cannot affect: the initial models (so the five 800-epoch UNSW models are not retrained) and the UNSW A0 runs. The rest of run 2 is kept under `results/previous/run2/` for the record. Without it, cell 4 stops (set `RECOMPUTE_MISSING = True` to recompute everything instead, ~+1 h).
+Rough cost: 41 new runs on GPU T4 x2 with 4 workers, **about 2.4 h in total** (3 of them train new 800-epoch models for the UNSW shift stream and start first), estimated from the measured run-2 per-run times; nothing is cut off, the plan is sized to fit. If a session dies, add the `ueft-results` dataset (it now holds run 3) again and Run All: finished runs are kept.
 """)
 
 md("## 1. Settings")
@@ -50,9 +52,11 @@ import os, sys, time, json, shutil, subprocess, glob, zipfile
 GIT_URL       = "https://github.com/ShubhamDidharia/AOC-IDS.git"   # used only if no uploaded code dataset is found
 GIT_BRANCH    = "main"
 SEEDS         = [5009, 5010, 5011, 5012, 5013]                      # reporting seeds (SPEC §7.4)
-AUX_SEEDS     = [5009, 5010, 5011]          # ablation, shift streams, analyst arm, flip sweep
+AUX_SEEDS     = [5009, 5010, 5011]          # shift streams, analyst arm, flip sweep (the ablation uses all SEEDS)
 DEV_SEEDS     = [5009, 5010]                # spec settings next to the recorded deviations
-PHASES        = ["grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]   # + "baseline" to redo G9 / the unmodified script (~+3 h)
+DATASETS      = ["unsw"]     # run 3: UNSW-NB15 only (user decision); ["nsl", "unsw"] brings NSL-KDD back
+PHASES        = ["core", "ablation", "shift", "analyst", "deviations"]   # run 3 (UNSW A0 imported from run 2); + "grid", "sweep", "baseline" exist
+RECOMPUTE_MISSING = False  # True: run even if run 2's models/A0 results are not attached (recomputes them, ~+1.5 h)
 RUN_ORIGINAL  = {"nsl": True, "unsw": True}   # only used by the optional "baseline" phase
 UNSW_EPOCHS   = 800        # SPEC §2 G9, decided on Kaggle 2026-12-06 (results/unsw_epochs.json); "auto" redoes it
 GRID_LIMIT    = 20_000     # stream rows per §7.3 grid run (0 = full stream, ~5x more grid time)
@@ -60,7 +64,7 @@ INCLUDE_A2    = False      # A2 has the same flags as A3 after the Phase 1 K = 1
 SHIFT_ARMS    = ["A0", "A3", "A4"]
 N_PARALLEL    = max(1, min(4, os.cpu_count() or 2))   # worker processes (Kaggle GPU sessions have 4 vCPUs)
 THREADS       = 1          # BLAS/OpenMP threads per worker
-BUDGET_HOURS  = 11.0       # safety net for Kaggle's 12 h limit only; the plan below finishes by itself in ~3.5 h
+BUDGET_HOURS  = 11.0       # safety net for Kaggle's 12 h limit only; the run-3 plan finishes by itself in ~2.25 h
 HARD_STOP_H   = 11.5
 RUN_TESTS     = True       # pytest -q (about 1-2 min) before the runs
 PUSH_DATASET  = "auto"     # "auto" = <your username>/ueft-results if the Kaggle API secrets are set; "" = no upload
@@ -184,6 +188,8 @@ def _extract_zips():
     return dirs
 
 def resume_from_inputs():
+    # run-2 output -> reuse its models, A0 runs and G9 only; a snapshot of this run -> restore everything
+    import kaggle_runner as kr
     n = 0
     states = glob.glob("/kaggle/input/**/runner_state.json", recursive=True)
     states += [s for d in _extract_zips() for s in glob.glob(os.path.join(d, "**", "runner_state.json"), recursive=True)]
@@ -191,19 +197,23 @@ def resume_from_inputs():
         prev = os.path.dirname(state)
         if os.path.basename(prev) == "results" and not os.path.isdir(os.path.join(prev, "results")):
             prev = os.path.dirname(prev)          # ueft_results.zip layout: results/runner_state.json
-        for sub in ("results", "ckpt"):
-            for f in glob.glob(os.path.join(prev, sub, "**", "*"), recursive=True):
-                if os.path.isfile(f):
-                    dst = os.path.join(REPO, os.path.relpath(f, prev))
-                    if not os.path.exists(dst):
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.copy2(f, dst)
-                        n += 1
-        print("resumed from", prev)
+        got = kr.import_results(prev, REPO, datasets=tuple(DATASETS))
+        n += got["ckpt"] + got["results"]
+        print(f"imported from {prev} ({got['run_id']}): {got['ckpt']} models, {got['results']} result files reused, "
+              f"{got['previous']} kept for the record under results/{kr.PREVIOUS_DIR}/")
     return n
 
 print("files copied from earlier sessions:", resume_from_inputs() if ON_KAGGLE or os.path.exists(SNAPSHOT) else 0)
 print("result files present:", len(glob.glob("results/*.json")), "| checkpoints:", len(glob.glob("ckpt/*.pt")))
+if not STREAM_LIMIT:
+    need = [f"ckpt/unsw_{s}_e{UNSW_EPOCHS}.pt" for s in SEEDS if "unsw" in DATASETS] +            [f"results/A0_{d}_{s}.json" for d in DATASETS for s in SEEDS]
+    missing = [f for f in need if not os.path.exists(f)]
+    if missing and not RECOMPUTE_MISSING:
+        raise RuntimeError(f"run 3 needs the results of run 2 as input (Add Input -> the ueft-results dataset or "
+                           f"ueft_results.zip uploaded as a dataset). Missing {len(missing)} files, e.g. {missing[:3]}. "
+                           "Or set RECOMPUTE_MISSING = True in cell 1 (~+1.5 h).")
+    print("run-2 inputs found: UNSW initial models and A0 results" if not missing else
+          f"RECOMPUTE_MISSING: {len(missing)} inputs missing, they are recomputed")
 """)
 
 md("## 5. Sanity tests (CPU, about 1–2 min)")
@@ -218,19 +228,17 @@ if RUN_TESTS:
 md(r"""
 ## 6. Run the experiment
 
-Phases (each run = one seed; finished runs are skipped):
+Phases (each run = one seed; finished runs are skipped). All phases run on `DATASETS` (run 3: UNSW only).
 
 | phase | what |
 |---|---|
-| grid | §7.3 grid (A5, 27 configs, tuning seeds 101/102, 20k-row streams, **stream** ground truth only) → frozen hyperparameters for all later runs |
-| core | A0, A3, A5 on both datasets, `SEEDS` (the headline numbers) |
-| ablation | A1, A4, A6 on NSL; A1, A4 on UNSW; `AUX_SEEDS` |
-| shift | S1 benign-mode holdout and S2 attack-family holdout (NSL) for A0, A3, A4; `AUX_SEEDS` |
-| analyst | A4 + analyst labels (review_budget 0.10) on S1 NSL. **Uses labels**, so it is reported separately |
-| deviations | the spec's setting next to each recorded deviation (NSL), `DEV_SEEDS` |
-| sweep | A0 RandomFlip sweep, flip 0 / 0.1 / 0.3 (0.2 = core A0), NSL, `AUX_SEEDS` |
+| core | A0, A3, A5, `SEEDS` (the headline numbers; A0 imported from run 2) |
+| ablation | A1, A4, A6, all `SEEDS` |
+| shift | S1 benign-mode holdout (service `dns` normals held out of X0, injected in the stream's 2nd half) for A0, A3, A4; `AUX_SEEDS`. A0 trains 3 new initial models here (started first) |
+| analyst | A4 + analyst labels (review_budget 0.10) on S1. **Uses labels**, so it is reported separately |
+| deviations | the spec's setting next to recorded deviations, `DEV_SEEDS`: A5 buffer 3·|X0|, A3 single-T calibration |
 
-The grid runs first (its winner feeds every later run); everything after it is one queue in the order above.
+Not in the run-3 plan: the §7.3 grid (the probe's operating point was chosen locally on stream labels, `tuning/`; the gate keeps the SPEC defaults, which run 2's grid did not beat) and the A0 RandomFlip sweep. Everything is one queue in the order above; runs that train a new initial model start first.
 
 The runner is a separate process (log: `/kaggle/working/runner.log`). This cell starts it, or re-attaches if it is already running, and prints its progress live: one line per run that starts or finishes, plus a heartbeat every 10 minutes. Stopping this cell does **not** stop the runs; run the cell again to watch. Per-run logs: `results/logs_runner/`.
 """)
@@ -260,6 +268,7 @@ if pid:
     print(f"runner already running (pid {pid}) -> attaching")
 else:
     settings = dict(seeds=SEEDS, aux_seeds=AUX_SEEDS, dev_seeds=DEV_SEEDS, phases=PHASES, run_original=RUN_ORIGINAL,
+                    datasets=DATASETS,
                     unsw_epochs=UNSW_EPOCHS, unsw_epoch_options=list(UNSW_EPOCH_OPTIONS), grid_limit=GRID_LIMIT,
                     include_a2=INCLUDE_A2, shift_arms=list(SHIFT_ARMS), n_parallel=N_PARALLEL, threads=THREADS,
                     gpus=GPUS, budget_h=BUDGET_HOURS - (time.time() - NB_T0) / 3600,
@@ -297,8 +306,9 @@ except KeyboardInterrupt:
 md("## 7. Build the tables and plots")
 code(r"""
 SMOKE = [f"--smoke", f"_smoke{STREAM_LIMIT}"] if STREAM_LIMIT else []
-for cmd in ([sys.executable, "scripts/aggregate.py", "--plots", "results/plots"] + SMOKE,
-            [sys.executable, "scripts/report.py"] + SMOKE):
+cmds = [[sys.executable, "scripts/aggregate.py", "--plots", "results/plots"] + SMOKE,
+        [sys.executable, "scripts/report.py"] + SMOKE]
+for cmd in cmds:
     r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PYTHONUTF8": "1"})
     print(r.stdout[-1500:], r.stderr[-3000:])
 """)
@@ -318,6 +328,7 @@ code(r"""
 display(Markdown(open("results/tables/main.md", encoding="utf-8").read()))
 if os.path.exists("results/tables/grid.md"):
     display(Markdown(open("results/tables/grid.md", encoding="utf-8").read()))
+
 """)
 
 md("## 10. Plots (SPEC §8)")

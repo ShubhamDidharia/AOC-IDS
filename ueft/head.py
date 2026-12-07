@@ -10,6 +10,15 @@ Posterior mode (C1, SPEC §4.1): score s_b = max_k cos(v_b, mu_k) against multi-
 2-component 1-D Gaussian mixture with a FREE mixing weight fit by EM on the training-pool scores,
 decision by posterior; branches fused as z = (logit_en + logit_de) / 2, prediction z > 0.
 All mixture maths in log space.
+
+Probe decision (`--decision probe`, DEVIATION from §4.1, user decision 2026-12-07, results/PROGRESS.md):
+the 1-D mixture is replaced by a logistic probe per branch on the L2-normalised embedding v_b, fit every
+round on X0 (true labels) under the current model. Why: the cosine scores of normal traffic form a very
+narrow spike with a long tail, attack scores spread widely, so every 1-D Gaussian fit put the boundary
+either just under the spike (AOC-IDS: stream FPR ~25 %; free-π EM on UNSW: test FPR ~50 %) or near the
+midpoint (shared σ: recall collapse). The probe threshold is shifted so that the X0 attack recall equals
+`target_recall` (detection-first operating point; 0 = the probe's own p > 0.5). Same outputs as the
+mixture head (logit_en/de, z, mode tags for d_M), so evidence, calibration, triage and XAI are unchanged.
 """
 from __future__ import annotations
 
@@ -120,11 +129,16 @@ SIGMA_FLOOR = 1e-4
 
 
 def em_two_gauss(s, init_labels, max_iter: int = 200, tol: float = 1e-6, floor: float = SIGMA_FLOOR,
-                 fix_pi: float | None = None) -> dict:
+                 fix_pi: float | None = None, tied: bool = False) -> dict:
     """EM for a 2-component 1-D Gaussian mixture (SPEC §4.1).
 
     Initialised from the pseudo-label split (as G3). `fix_pi` fixes pi_attack (0.5 reproduces the
     legacy equal-weight model; used in tests). The normal component is the one with the larger mean.
+
+    `tied=True` is a DEVIATION (user decision 2026-12-07, results/PROGRESS.md): one σ shared by both
+    components (pooled M-step). On UNSW the normal scores are bimodal; with a σ per component, free-π EM
+    converged to a normal component ~0.0007 wide and labelled the other ~25 % of normals as attacks
+    (A1/A3/A5 UNSW test FPR 50-64 %). A shared σ gives a single threshold on the score.
     """
     s = np.asarray(s, dtype=np.float64).ravel()
     a = np.asarray(init_labels).ravel() == 1
@@ -132,6 +146,8 @@ def em_two_gauss(s, init_labels, max_iter: int = 200, tol: float = 1e-6, floor: 
         a = s < np.median(s)
     mu = np.array([s[~a].mean(), s[a].mean()])
     sd = np.maximum(np.array([s[~a].std(), s[a].std()]), floor)
+    if tied:   # pooled within-class σ
+        sd = np.full(2, max(np.sqrt(((s - np.where(a, mu[1], mu[0])) ** 2).mean()), floor))
     pi = np.array([1 - a.mean(), a.mean()]) if fix_pi is None else np.array([1 - fix_pi, fix_pi])
     prev, n_iter, cur = -np.inf, 0, -np.inf
     for n_iter in range(1, max_iter + 1):
@@ -141,7 +157,10 @@ def em_two_gauss(s, init_labels, max_iter: int = 200, tol: float = 1e-6, floor: 
         r = np.exp(lp - ll[:, None])
         nk = r.sum(axis=0) + 1e-12
         mu = (r * s[:, None]).sum(axis=0) / nk
-        sd = np.maximum(np.sqrt((r * (s[:, None] - mu) ** 2).sum(axis=0) / nk), floor)
+        if tied:
+            sd = np.full(2, max(np.sqrt((r * (s[:, None] - mu) ** 2).sum() / len(s)), floor))
+        else:
+            sd = np.maximum(np.sqrt((r * (s[:, None] - mu) ** 2).sum(axis=0) / nk), floor)
         if fix_pi is None:
             pi = nk / nk.sum()
         if abs(cur - prev) < tol:
@@ -161,13 +180,62 @@ def log_odds_attack(s, fit: dict) -> np.ndarray:
     return la - ln
 
 
-def fit_posterior(protos, model, x_train, y_train, fix_pi: float | None = None) -> dict:
+def fit_posterior(protos, model, x_train, y_train, fix_pi: float | None = None, tied: bool = False) -> dict:
     """EM fit per branch on the training-pool scores, initialised from the pseudo-labels (G3)."""
     from .prototypes import assign, embed  # local import avoids a cycle
 
     v_tr = embed(model, x_train)
     y_tr = y_train.detach().cpu().numpy() if torch.is_tensor(y_train) else np.asarray(y_train)
-    return {b: em_two_gauss(assign(v_tr[b], protos.cents[b])[0], y_tr, fix_pi=fix_pi) for b in ("en", "de")}
+    return {b: em_two_gauss(assign(v_tr[b], protos.cents[b])[0], y_tr, fix_pi=fix_pi, tied=tied) for b in ("en", "de")}
+
+
+# ============================== probe decision (run 3) ==========================================
+def fit_probe(v0: dict, y0, target_recall: float = 0.0, models: dict | None = None, C: float = 1.0,
+              max_iter: int = 300, target_fpr: float = 0.0) -> tuple[dict, dict]:
+    """Per-branch logistic probe on X0 embeddings (true labels). `models` (previous round) warm-starts lbfgs.
+
+    Returns (fits, models). fits[b] = {"kind": "probe", "w", "c", "offset", ...}: logit_b(v) = v @ w + c, where
+    c already includes -offset. Threshold: target_fpr > 0 -> offset = (1 - target_fpr) quantile of the fused X0
+    NORMAL logits (FPR budget on X0); else target_recall > 0 -> offset = (1 - target_recall) quantile of the fused
+    X0 attack logits; else 0 (the probe's own p > 0.5).
+    """
+    from sklearn.linear_model import LogisticRegression
+
+    y0 = np.asarray(y0.detach().cpu().numpy() if torch.is_tensor(y0) else y0).astype(int).ravel()
+    models = dict(models or {})
+    raw = {}
+    for b in ("en", "de"):
+        m = models.get(b)
+        if m is None:
+            m = LogisticRegression(C=C, max_iter=max_iter, warm_start=True)
+        m.fit(v0[b], y0)
+        models[b] = m
+        raw[b] = (m.coef_[0].astype(np.float64), float(m.intercept_[0]))
+    z0 = sum(v0[b] @ raw[b][0] + raw[b][1] for b in ("en", "de")) / 2.0
+    if target_fpr and (y0 == 0).any():
+        offset = float(np.quantile(z0[y0 == 0], 1.0 - target_fpr))
+    elif target_recall and (y0 == 1).any():
+        offset = float(np.quantile(z0[y0 == 1], 1.0 - target_recall))
+    else:
+        offset = 0.0
+    zc = z0 - offset
+    fits = {b: {"kind": "probe", "w": raw[b][0], "c": raw[b][1] - offset, "offset": offset,
+                "target_recall": target_recall, "target_fpr": target_fpr,
+                "x0_recall": float((zc[y0 == 1] > 0).mean()) if (y0 == 1).any() else None,
+                "x0_fpr": float((zc[y0 == 0] > 0).mean()) if (y0 == 0).any() else None} for b in ("en", "de")}
+    return fits, models
+
+
+def branch_logit(s, v, fit: dict) -> np.ndarray:
+    """Log-odds of one branch: probe (linear in the embedding) or mixture (1-D score)."""
+    if fit.get("kind") == "probe":
+        return np.asarray(v, dtype=np.float64) @ fit["w"] + fit["c"]
+    return log_odds_attack(s, fit)
+
+
+def loggable_fits(fits: dict) -> dict:
+    """Fits for the JSON round log (probe weights are dropped; only the threshold facts are kept)."""
+    return {b: {k: v for k, v in f.items() if k not in ("w", "c")} for b, f in fits.items()}
 
 
 def apply_posterior(protos, fits: dict, model, x) -> dict:
@@ -183,7 +251,7 @@ def apply_posterior(protos, fits: dict, model, x) -> dict:
     out, logits = {"fits": fits, "v_en": v["en"]}, {}
     for b in ("en", "de"):
         s, k = assign(v[b], protos.cents[b])
-        logits[b] = log_odds_attack(s, fits[b])
+        logits[b] = branch_logit(s, v[b], fits[b])
         out[f"score_{b}"], out[f"mode_{b}"], out[f"logit_{b}"] = s, k, logits[b]
         out[f"pred_{b}"] = (logits[b] > 0).astype("int32")
     z = (logits["en"] + logits["de"]) / 2.0
@@ -194,6 +262,7 @@ def apply_posterior(protos, fits: dict, model, x) -> dict:
     return out
 
 
-def posterior_head(protos, model, x_train, y_train, x_test, fix_pi: float | None = None) -> dict:
+def posterior_head(protos, model, x_train, y_train, x_test, fix_pi: float | None = None,
+                   tied: bool = False) -> dict:
     """C1 decision head = fit on the training pool, then apply to x_test."""
-    return apply_posterior(protos, fit_posterior(protos, model, x_train, y_train, fix_pi), model, x_test)
+    return apply_posterior(protos, fit_posterior(protos, model, x_train, y_train, fix_pi, tied), model, x_test)

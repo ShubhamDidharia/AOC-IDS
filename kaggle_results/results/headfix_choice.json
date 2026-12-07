@@ -1,0 +1,30 @@
+{
+ "chosen": "free",
+ "tag": "",
+ "label": "SPEC head (free \u03c0, \u03c3 per component)",
+ "why": "no variant has stream F1 \u2265 A0 \u2212 0.5 pp and FPR \u2264 A0 on both datasets; best worst-case balanced-accuracy margin over A0",
+ "score": {
+  "free": {
+   "nsl": {
+    "fpr": 25.742092457420924,
+    "margin": -0.2201702837964632,
+    "dfpr": 1.293438086216824,
+    "bacc_margin": -0.2988132951003877
+   },
+   "unsw": {
+    "fpr": 24.798569992179644,
+    "margin": 5.057651836425904,
+    "dfpr": 23.27829292816445,
+    "bacc_margin": -2.385497937103011
+   }
+  },
+  "pi05": {
+   "nsl": {
+    "fpr": 29.475052216291484,
+    "margin": -1.7977312400915508,
+    "dfpr": 5.026397845087384,
+    "bacc_margin": -2.1378761512782773
+   }
+  }
+ }
+}

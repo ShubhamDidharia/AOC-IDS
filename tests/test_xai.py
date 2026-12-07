@@ -81,3 +81,14 @@ def test_surrogate_and_treeshap_additivity():
     assert np.allclose(contrib.sum(1), sur.predict(X[:10]), atol=1e-6)     # TreeSHAP is additive
     sh = xai.tree_shap(sur, X[:200])
     assert np.abs(sh[:, :2]).mean() > 5 * np.abs(sh[:, 2:]).mean()        # finds the informative features
+
+
+def test_z_torch_matches_probe_head(toy):
+    """Run-3 probe decision: the differentiable z used by IG equals the head's z."""
+    from ueft.head import fit_probe
+    model, x, y, protos, _ = toy
+    fits, _ = fit_probe(embed(model, x), y, target_recall=0.97)
+    z_head = apply_posterior(protos, fits, model, x[:50])["z"]
+    with torch.no_grad():
+        z_t = xai.z_torch(model, x[:50], protos, fits).numpy()
+    assert np.allclose(z_t, z_head, rtol=1e-4, atol=1e-4)

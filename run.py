@@ -36,6 +36,16 @@ def run_one(cfg, data, seed, device, log=print) -> dict:
     t0 = time.time()
     st = online_phase(cfg, data.x_train, data.y_train, seed, device, log=log,
                       feature_names=data.feature_names, data=data)
+    if cfg.stream_only:   # tuning runs (SPEC §7.3): the test set is never evaluated
+        c = {k: sum(r["pl_counts"][k] for r in st.rounds) for k in ("tp", "fp", "tn", "fn")}
+        final = {"stream_only": True, "stream_counts": c}
+        res = {"config": {**cfg.to_dict(), "seed": seed, "device": str(device)}, "git": git_hash(),
+               "rounds": st.rounds, "final": {**final, "sec_total": time.time() - t0}}
+        write_json(result_path(cfg, seed), res)
+        f1 = 2 * c["tp"] / max(2 * c["tp"] + c["fp"] + c["fn"], 1)
+        log(f"[seed {seed}] STREAM (no test eval) f1={f1:.4f} fpr={c['fp'] / max(c['fp'] + c['tn'], 1):.4f} "
+            f"rec={c['tp'] / max(c['tp'] + c['fn'], 1):.4f} -> {result_path(cfg, seed)}")
+        return res
     mm = mode_mask(data.x_test, data.y_test, data.feature_names, cfg.dataset) if cfg.shift == "benign_holdout" else None
     final, _ = final_eval(cfg, st, data.x_test, data.y_test, device, data.test_family, mode_mask=mm)
     final["sec_total"] = time.time() - t0

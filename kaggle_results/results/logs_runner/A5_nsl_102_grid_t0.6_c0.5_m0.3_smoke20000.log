@@ -1,0 +1,13 @@
+[seed 102] loaded initial checkpoint ckpt/nsl_102_e4.pt
+[seed 102] prototypes: K={'en': 1, 'de': 1} silhouette={'en': {}, 'de': {}}
+[seed 102] round 0: n=2000 pl_prec=0.7506 pl_fpr=0.2682 A/Q/R=0.74/0.17/0.09 acc_prec=0.9957 D_t=0.011 psi_frozen=0.011 anchors=733 D_all=0.006 psi_frozen_all=0.006 pool=26669 4.7s
+[seed 102] round 1: n=2000 pl_prec=0.7867 pl_fpr=0.2350 A/Q/R=0.76/0.16/0.07 acc_prec=0.9891 D_t=0.012 psi_frozen=0.013 anchors=1530 D_all=0.005 psi_frozen_all=0.005 pool=28233 3.7s
+[seed 102] round 2: n=2000 pl_prec=0.8036 pl_fpr=0.2208 A/Q/R=0.78/0.12/0.10 acc_prec=0.9948 D_t=0.011 psi_frozen=0.010 anchors=2303 D_all=0.005 psi_frozen_all=0.005 pool=29805 3.8s
+[seed 102] round 3: n=2000 pl_prec=0.7579 pl_fpr=0.2559 A/Q/R=0.74/0.12/0.13 acc_prec=0.9886 D_t=0.012 psi_frozen=0.011 anchors=3071 D_all=0.005 psi_frozen_all=0.005 pool=31306 3.8s
+[seed 102] round 4: n=2000 pl_prec=0.7713 pl_fpr=0.2477 A/Q/R=0.77/0.09/0.14 acc_prec=0.9933 D_t=0.011 psi_frozen=0.010 anchors=3839 D_all=0.005 psi_frozen_all=0.004 pool=32751 3.9s
+[seed 102] round 5: n=2000 pl_prec=0.7421 pl_fpr=0.3121 A/Q/R=0.73/0.12/0.16 acc_prec=0.9948 D_t=0.013 psi_frozen=0.011 anchors=4512 D_all=0.004 psi_frozen_all=0.003 pool=32751 5.2s
+[seed 102] round 6: n=2000 pl_prec=0.7099 pl_fpr=0.3607 A/Q/R=0.70/0.11/0.19 acc_prec=0.9987 D_t=0.012 psi_frozen=0.010 anchors=5154 D_all=0.004 psi_frozen_all=0.004 pool=32751 4.4s
+[seed 102] round 7: n=2000 pl_prec=0.7070 pl_fpr=0.3658 A/Q/R=0.72/0.11/0.17 acc_prec=1.0 D_t=0.014 psi_frozen=0.013 anchors=5798 D_all=0.004 psi_frozen_all=0.004 pool=32751 4.3s
+[seed 102] round 8: n=2000 pl_prec=0.6887 pl_fpr=0.3698 A/Q/R=0.72/0.11/0.17 acc_prec=0.9987 D_t=0.017 psi_frozen=0.018 anchors=6463 D_all=0.005 psi_frozen_all=0.006 pool=32751 4.1s
+[seed 102] round 9: n=2000 pl_prec=0.6907 pl_fpr=0.3827 A/Q/R=0.72/0.10/0.18 acc_prec=1.0 D_t=0.018 psi_frozen=0.011 anchors=6732 D_all=0.005 psi_frozen_all=0.004 pool=32751 4.0s
+[seed 102] TEST acc=0.8654 f1=0.8920 fpr=0.2815 auroc=0.9285 ece=0.0765 -> /kaggle/working/AOC-IDS/results/grid/A5_nsl_102_grid_t0.6_c0.5_m0.3_smoke20000.json

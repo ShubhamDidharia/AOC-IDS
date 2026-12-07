@@ -1,0 +1,12 @@
+[seed 102] initial training: 4 epochs on |X0|=25194
+[seed 102] round 0: n=2000 pl_prec=0.8376 pl_fpr=0.1555 pool=27194 1.7s
+[seed 102] round 1: n=2000 pl_prec=0.8318 pl_fpr=0.1748 pool=29194 2.1s
+[seed 102] round 2: n=2000 pl_prec=0.8511 pl_fpr=0.1577 pool=31194 1.8s
+[seed 102] round 3: n=2000 pl_prec=0.8267 pl_fpr=0.1670 pool=33194 2.0s
+[seed 102] round 4: n=2000 pl_prec=0.8289 pl_fpr=0.1710 pool=35194 2.1s
+[seed 102] round 5: n=2000 pl_prec=0.8197 pl_fpr=0.1951 pool=37194 2.2s
+[seed 102] round 6: n=2000 pl_prec=0.8250 pl_fpr=0.1841 pool=39194 2.5s
+[seed 102] round 7: n=2000 pl_prec=0.8278 pl_fpr=0.1824 pool=41194 2.5s
+[seed 102] round 8: n=2000 pl_prec=0.8096 pl_fpr=0.1913 pool=43194 2.5s
+[seed 102] round 9: n=2000 pl_prec=0.8303 pl_fpr=0.1732 pool=45194 2.7s
+[seed 102] TEST acc=0.8884 f1=0.9041 fpr=0.1589 auroc=0.9326 ece=0.5780 -> /kaggle/working/AOC-IDS/results/grid/A0_nsl_102_smoke20000.json

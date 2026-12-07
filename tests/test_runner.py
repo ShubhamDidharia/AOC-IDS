@@ -30,7 +30,7 @@ def test_parse_original_log():
 
 def test_phase_jobs(tmp_path):
     S = kr.Settings(seeds=[5009, 5010], aux_seeds=[5009, 5010, 5011], out=str(tmp_path), unsw_epochs="auto",
-                    run_original={"nsl": True, "unsw": False})
+                    run_original={"nsl": True, "unsw": False}, datasets=["nsl", "unsw"])
     st = {"unsw_epochs": 800, "grid_flags": ["--tau_acc=0.4"]}
     base = kr.build_phase("baseline", S, st)
     assert [j.name for j in base][:2] == ["original_nsl", "A0_nsl_5009"]
@@ -47,18 +47,24 @@ def test_phase_jobs(tmp_path):
     dev = kr.build_phase("deviations", S, st)
     m3 = next(j for j in dev if j.name.endswith("_m3"))
     assert m3.cmd.index("--buffer_mult") > m3.cmd.index("--tau_acc=0.4")                    # explicit flag wins
-    assert len(kr.build_phase("shift", S, st)) == 3 * 3 * 2                                 # aux seeds, NSL only
+    # S1 + S2 on NSL, S1 only on UNSW
+    assert len(kr.build_phase("shift", S, st)) == 3 * 3 * 2 + 3 * 3
 
 
 def test_default_plan_size():
-    """The default Kaggle plan (no baseline) stays ~4 h: guard against the job list silently growing back."""
+    """The default Kaggle plan (run 3, UNSW only) stays ~2.4 h: guard against the job list silently growing back.
+    UNSW A0 core runs are imported from run 2 (skipped as existing), so 41 runs are new; only the 3 S1 A0 runs
+    train new initial models."""
     S = kr.Settings()
     st = {"unsw_epochs": 800, "grid_flags": []}
-    assert "baseline" not in S.phases and S.n_parallel == 4
+    assert S.datasets == ["unsw"] and S.n_parallel == 4
+    assert S.phases == ["core", "ablation", "shift", "analyst", "deviations"]
+    jobs = [j for ph in S.phases for j in kr.build_phase(ph, S, st)]
+    assert all(j.ds == "unsw" for j in jobs)
     n = {ph: len(kr.build_phase(ph, S, st)) for ph in S.phases}
-    assert n == {"grid": 56, "core": 30, "ablation": 15, "shift": 18, "analyst": 3, "deviations": 8, "sweep": 9}
-    assert sum(1 for ph in ("ablation", "shift", "analyst", "deviations", "sweep")
-               for j in kr.build_phase(ph, S, st) if j.ds == "unsw") == 6                   # no new UNSW models
+    assert n == {"core": 15, "ablation": 15, "shift": 9, "analyst": 3, "deviations": 4}
+    new = [j for j in jobs if not (j.name.startswith("A0_") and j.phase == "core")]
+    assert len(new) == 41
 
 
 def _dummy(name, key, sec, tmp_path, phase="core"):
@@ -121,3 +127,33 @@ def test_settings_file_roundtrip(tmp_path):
     d = json.loads(json.dumps({k: (list(v) if isinstance(v, tuple) else v) for k, v in S.__dict__.items()}))
     S2 = kr.Settings(**d)
     assert S2.snapshot == "/x/s.zip" and list(S2.grid_seeds) == [101, 102] and S2.n_parallel == 4
+
+
+
+def test_import_results(tmp_path):
+    """An earlier run: checkpoints + A0 + G9 are reused, the rest goes to results/previous/<id>/ only.
+    The same run id (a crash of this run): everything is restored."""
+    src = tmp_path / "snap"
+    (src / "results" / "grid").mkdir(parents=True)
+    (src / "ckpt").mkdir()
+    for f in ("A0_nsl_5009.json", "A0_unsw_5009.json", "A0_nsl_5009_flip0.json", "A3_nsl_5009.json",
+              "unsw_epochs.json", "grid/winner.json"):
+        (src / "results" / f).write_text("{}")
+    (src / "ckpt" / "unsw_5009_e800.pt").write_bytes(b"x")
+    root = tmp_path / "repo"
+    n = kr.import_results(src, root)
+    res = root / "results"
+    assert n["run_id"] == "run2" and n["ckpt"] == 1 and (root / "ckpt" / "unsw_5009_e800.pt").exists()
+    assert (res / "A0_unsw_5009.json").exists()                          # default datasets: UNSW only
+    assert not (res / "A0_nsl_5009.json").exists() and (res / "previous" / "run2" / "A0_nsl_5009.json").exists()
+    kr.import_results(src, root, datasets=("nsl", "unsw"))
+    assert (res / "A0_nsl_5009.json").exists() and (res / "A0_nsl_5009_flip0.json").exists()
+    assert (res / "unsw_epochs.json").exists()
+    assert not (res / "A3_nsl_5009.json").exists() and not (res / "grid").exists()
+    assert (res / "previous" / "run2" / "A3_nsl_5009.json").exists()
+    assert (res / "previous" / "run2" / "grid" / "winner.json").exists()
+    # crash of this run: restore everything (but never re-import the previous/ copies of the previous run)
+    (src / "results" / "RUN_ID").write_text(kr.RUN_ID)
+    root2 = tmp_path / "repo2"
+    kr.import_results(src, root2)
+    assert (root2 / "results" / "A3_nsl_5009.json").exists() and (root2 / "results" / "grid" / "winner.json").exists()

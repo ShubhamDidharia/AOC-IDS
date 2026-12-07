@@ -24,6 +24,15 @@ batch (not only accepted normals). D_t = max(D_t predicted-normal, D_t whole-bat
 mode that the model labels 100 % attack never appears among predicted normals, so step 3 cannot see it
 (S1: domain_u rows predicted attack 100 %, D_t flat at ≈0.02). Whole-batch PSI on S1 measured 0.004
 before injection and 0.089 at injection, decaying to 0.013 as the EMA absorbs it.
+
+DEVIATION (run 3, 2026-12-07, `--psi_absorb pred_normal`; default `accepted` = SPEC step 4): the EMA reference
+absorbs ALL of the batch's predicted normals, i.e. the same population step() compares against it. With only
+accepted normals the reference is a biased sample (Accept excludes the novel / low-confidence tail that
+Quarantine takes), so PSI_ema grows on an UNSHIFTED stream; once drift_hi blocks Accept, nothing is absorbed
+and the gate locks shut for good. Measured with the probe head (UNSW A5, seed 5009, tuning/results):
+PSI_frozen 0.03-0.05 every round, PSI_ema 0.03 -> 0.19 in 5 rounds, Accept 86 % -> 0 % from round 6 to the
+end. Safety is unchanged: D_t only routes to Review, and the anchor reservoir (which moves the prototypes)
+still takes only gated, confident, non-novel accepted normals.
 """
 from __future__ import annotations
 

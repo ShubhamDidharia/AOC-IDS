@@ -3,16 +3,21 @@
 Each job is one `run.py` invocation for ONE seed (or one run of the unmodified `online_training.py`), so work is
 saved run by run and a later session resumes where this one stopped (finished result files are skipped).
 
-Phases, in priority order (any subset). Default = everything except `baseline` (~4 h on Kaggle T4 x2, 4 workers):
+Phases, in priority order (any subset), on `Settings.datasets`. Default = the run-3 plan: UNSW-NB15 only (user
+decision 2026-12-07), phases core, ablation, shift, analyst, deviations, ~2.4 h on Kaggle T4 x2 with 4 workers. It
+REUSES run 2: its UNSW A0 results (A0 does not depend on the UEFT changes) and initial checkpoints are imported (see
+`import_results`), so only the UEFT arms and the UNSW shift stream (3 new initial models) are run:
   baseline    (optional, off by default) unmodified online_training.py (NSL, UNSW) and A0 UNSW at every candidate
               initial-epoch setting (SPEC §2 G9). Done once on Kaggle (2026-12-06): G9 -> 800, see results/unsw_epochs.json
   grid        §7.3 grid (scripts/grid.py configs) on tuning seeds 101/102 → winner flags for every later run
   core        A0, A3, A5, both datasets, all `seeds` (the headline numbers)
-  ablation    A1, A4, A6 on NSL and `ablation_unsw_arms` on UNSW, `aux_seeds` (+ A2 if asked: same flags as A3)
-  shift       S1 benign_holdout and S2 family_holdout on NSL (+ S1 on UNSW if `shift_unsw`), `aux_seeds`
+  ablation    A1, A4, A6 on NSL and `ablation_unsw_arms` on UNSW, `ablation_seeds` (default: all `seeds`)
+  shift       S1 benign_holdout (both datasets) and S2 family_holdout (NSL only), `aux_seeds`
   analyst     A4 + review_budget 0.10 on S1 NSL (USES stream labels, reported separately), `aux_seeds`
   deviations  spec setting next to each recorded deviation (NSL), `dev_seeds`
   sweep       A0 flip_percent sweep (NSL), `aux_seeds`; flip 0.2 is the core A0 run itself
+  (grid and sweep are not in the default plan any more: the run-3 head and gate settings were tuned locally on the
+   tuning seeds' streams (tuning/, results/PROGRESS.md), and the A0 flip sweep is imported from run 2.)
 Only the grid is a barrier (its winner feeds every later run); all later phases go into ONE queue in this order,
 so workers never sit idle at the tail of a phase.
 
@@ -55,7 +60,9 @@ UNSW_FLAGS = ["--flip_percent", "0.05", "--sample_interval", "2784"]          # 
 FULL_STREAM = {"nsl": 100_779, "unsw": 140_273}                               # rows in the unlabelled stream
 EST_SEC = {"nsl": 480.0, "unsw": 3000.0}        # first guess, seconds per full-stream run (refined as runs finish)
 ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
-DEFAULT_PHASES = [p for p in ALL_PHASES if p != "baseline"]
+DEFAULT_PHASES = ["core", "ablation", "shift", "analyst", "deviations"]   # on Settings.datasets (run 3: UNSW)
+RUN_ID = "run3-probe"           # results/RUN_ID; results of an earlier run id are imported selectively
+PREVIOUS_DIR = "previous"       # results/previous/<run id>/: earlier run's results, kept for the record
 STATE_FILE = "runner_state.json"
 PID_FILE = "runner.pid"
 
@@ -63,7 +70,8 @@ PID_FILE = "runner.pid"
 @dataclass
 class Settings:
     seeds: list = field(default_factory=lambda: [5009, 5010, 5011, 5012, 5013])
-    aux_seeds: list = field(default_factory=lambda: [5009, 5010, 5011])     # ablation/shift/analyst/sweep
+    aux_seeds: list = field(default_factory=lambda: [5009, 5010, 5011])     # shift/analyst/sweep
+    ablation_seeds: list | None = None      # None = `seeds` (run 3: all 5 seeds for the ablation arms)
     dev_seeds: list = field(default_factory=lambda: [5009, 5010])           # deviations
     phases: list = field(default_factory=lambda: list(DEFAULT_PHASES))
     run_original: dict = field(default_factory=lambda: {"nsl": True, "unsw": True})
@@ -72,9 +80,9 @@ class Settings:
     grid_limit: int = 20_000                # stream rows per grid run (0 = full stream)
     grid_seeds: tuple = (101, 102)
     include_a2: bool = False
-    ablation_unsw_arms: tuple = ("A1", "A4")  # A6 (stretch, XAI) on NSL only
-    shift_arms: tuple = ("A0", "A3", "A4")
-    shift_unsw: bool = False                # S1 on UNSW needs 5 new 800-epoch initial models (~3 GPU-h)
+    datasets: list = field(default_factory=lambda: ["unsw"])   # run 3: UNSW-NB15 only (user decision 2026-12-07)
+    ablation_unsw_arms: tuple = ("A1", "A4", "A6")
+    shift_arms: tuple = ("A0", "A3", "A4")  # UNSW S1: A0 trains 3 new 800-epoch initial models (started first)
     sweep_flips: tuple = ("0", "0.1", "0.3")
     n_parallel: int = 4
     threads: int = 1
@@ -101,6 +109,7 @@ class Job:
     kind: str = "run"
     post: object = None          # callable(job, log_path) -> bool
     attempts: int = 0
+    ckpt: Path | None = None     # initial checkpoint this job loads or trains
 
 
 # ---------------------------------------------------------------------------------------------- job builders
@@ -114,6 +123,7 @@ def run_job(S: Settings, st: dict, phase: str, arm: str, ds: str, seed: int, *, 
             use_grid: bool = True) -> Job:
     from run import result_path
     from ueft.config import parse_config
+    from ueft.loop import ckpt_path
 
     limit = S.stream_limit if limit is None else limit
     args = ["--preset", arm, "--dataset", ds, "--seeds", str(seed)]
@@ -134,7 +144,7 @@ def run_job(S: Settings, st: dict, phase: str, arm: str, ds: str, seed: int, *, 
     name = result_path(cfg, seed).stem
     return Job(name=name, phase=phase, ds=ds, frac=frac, key=(ds, seed, cfg.epochs, shift),
                cmd=[sys.executable, "-u", "run.py", *args, "--cuda", "0", "--skip_existing"],
-               out=_abs(result_path(cfg, seed)))
+               out=_abs(result_path(cfg, seed)), ckpt=_abs(ckpt_path(cfg, seed, "cuda" if S.gpus else "cpu")))
 
 
 def original_job(S: Settings, ds: str) -> Job:
@@ -191,36 +201,33 @@ def build_phase(name: str, S: Settings, st: dict) -> list[Job]:
                                         "--buffer_mult", str(c["buffer_mult"]))))
     elif name == "core":
         # A0 UNSW first: it trains each seed's 800-epoch initial model (the longest jobs), the rest fill around it
-        J += [run_job(S, st, name, "A0", "unsw", seed) for seed in S.seeds]
+        J += [run_job(S, st, name, "A0", ds, seed) for ds in ("unsw", "nsl") if ds in S.datasets for seed in S.seeds]
         for seed in S.seeds:
-            J += [run_job(S, st, name, arm, "nsl", seed) for arm in ("A0", "A3", "A5")]
-            J += [run_job(S, st, name, arm, "unsw", seed) for arm in ("A3", "A5")]
+            J += [run_job(S, st, name, arm, ds, seed) for ds in S.datasets for arm in ("A3", "A5")]
     elif name == "ablation":
-        nsl_arms = (["A2"] if S.include_a2 else []) + ["A1", "A4", "A6"]
-        for seed in S.aux_seeds:
-            J += [run_job(S, st, name, arm, "nsl", seed) for arm in nsl_arms]
-            J += [run_job(S, st, name, arm, "unsw", seed) for arm in S.ablation_unsw_arms]
+        arms = {"nsl": (["A2"] if S.include_a2 else []) + ["A1", "A4", "A6"], "unsw": list(S.ablation_unsw_arms)}
+        for seed in (S.ablation_seeds or S.seeds):
+            J += [run_job(S, st, name, arm, ds, seed) for ds in S.datasets for arm in arms[ds]]
     elif name == "shift":
-        for seed in S.aux_seeds:
-            for arm in S.shift_arms:
-                J.append(run_job(S, st, name, arm, "nsl", seed, shift="benign_holdout"))
-                J.append(run_job(S, st, name, arm, "nsl", seed, shift="family_holdout"))
-                if S.shift_unsw:
-                    J.append(run_job(S, st, name, arm, "unsw", seed, shift="benign_holdout"))
+        shifts = {"nsl": ("benign_holdout", "family_holdout"), "unsw": ("benign_holdout",)}   # S2 is NSL-only
+        for ds in S.datasets:
+            for seed in S.aux_seeds:
+                J += [run_job(S, st, name, arm, ds, seed, shift=sh) for arm in S.shift_arms for sh in shifts[ds]]
     elif name == "analyst":
-        for seed in S.aux_seeds:
-            J.append(run_job(S, st, name, "A4", "nsl", seed, shift="benign_holdout", tag="rb0.10",
-                             extra=("--review_budget", "0.10")))
+        for ds in S.datasets:
+            for seed in S.aux_seeds:
+                J.append(run_job(S, st, name, "A4", ds, seed, shift="benign_holdout", tag="rb0.10",
+                                 extra=("--review_budget", "0.10")))
     elif name == "deviations":
-        for seed in S.dev_seeds:
-            J.append(run_job(S, st, name, "A5", "nsl", seed, tag="m3", extra=("--buffer_mult", "3")))
-            J.append(run_job(S, st, name, "A1", "nsl", seed, tag="kauto", extra=("--prototypes", "auto")))
-            J.append(run_job(S, st, name, "A3", "nsl", seed, tag="t1", extra=("--calib", "single")))
-            J.append(run_job(S, st, name, "A3", "nsl", seed, tag="pi05", extra=("--fix_pi", "0.5")))
+        for ds in S.datasets:
+            for seed in S.dev_seeds:
+                J.append(run_job(S, st, name, "A5", ds, seed, tag="m3", extra=("--buffer_mult", "3")))
+                J.append(run_job(S, st, name, "A3", ds, seed, tag="t1", extra=("--calib", "single")))
     elif name == "sweep":
-        for seed in S.aux_seeds:
-            for f in S.sweep_flips:
-                J.append(run_job(S, st, name, "A0", "nsl", seed, tag=f"flip{f}", extra=("--flip_percent", f)))
+        for ds in S.datasets:
+            for seed in S.aux_seeds:
+                for f in S.sweep_flips:
+                    J.append(run_job(S, st, name, "A0", ds, seed, tag=f"flip{f}", extra=("--flip_percent", f)))
     else:
         raise ValueError(f"unknown phase {name}")
     return J
@@ -325,6 +332,49 @@ def push_snapshot(S: Settings, zip_path: Path, logdir: Path, msg: str):
     return subprocess.Popen(["bash", "-c", cmd], stdout=fh, stderr=subprocess.STDOUT)
 
 
+# ---------------------------------------------------------------------------------------------- importing runs
+def _copy_missing(src: Path, dst: Path) -> int:
+    if dst.exists():
+        return 0
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return 1
+
+
+def import_results(src: Path, root: Path | None = None, out: str = "results", datasets=("unsw",)) -> dict:
+    """Bring a snapshot / earlier output (a folder holding results/ and ckpt/) into this checkout.
+
+    Same RUN_ID (a crash of this run): everything is restored. Earlier run: initial checkpoints, the A0 runs, the
+    unmodified-script runs and the G9 choice are reused (none of them depends on the UEFT changes); the rest of its
+    results is kept under results/previous/<its run id>/ for the record and never mixed into this run's tables.
+    """
+    root = Path(root or ROOT)
+    src = Path(src)
+    sres, dres = src / "results", root / out
+    rid_f = sres / "RUN_ID"
+    rid = rid_f.read_text(encoding="utf-8").strip() if rid_f.exists() else "run2"
+    n = {"ckpt": 0, "results": 0, "previous": 0, "run_id": rid}
+    for f in (src / "ckpt").glob("*.pt"):
+        n["ckpt"] += _copy_missing(f, root / "ckpt" / f.name)
+    if not sres.is_dir():
+        return n
+    for f in sres.rglob("*"):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(sres)
+        if rid == RUN_ID:
+            n["results"] += _copy_missing(f, dres / rel)
+            continue
+        if rel.parts[0] == PREVIOUS_DIR:
+            continue
+        n["previous"] += _copy_missing(f, dres / PREVIOUS_DIR / rid / rel)
+        reuse = (len(rel.parts) == 1 and rel.suffix == ".json" and rel.name.split("_")[:1] == ["A0"]
+                 and rel.name.split("_")[1] in datasets) or rel.name == "unsw_epochs.json"             or (rel.parts[0] == "original" and any(f"_{d}" in rel.name for d in datasets))
+        if reuse:
+            n["results"] += _copy_missing(f, dres / rel)
+    return n
+
+
 # ---------------------------------------------------------------------------------------------- scheduler
 class Runner:
     def __init__(self, S: Settings, log=print):
@@ -423,6 +473,8 @@ class Runner:
                 if j.key:
                     self.ready_keys.add(j.key)
             else:
+                if j.key and j.ckpt is not None and j.ckpt.exists():
+                    self.ready_keys.add(j.key)          # initial model already cached (e.g. resumed ckpt/)
                 pending.append(j)
         last_beat = time.time()
         while True:
@@ -509,6 +561,8 @@ def run_all(S: Settings, log=print) -> dict:
     p = _abs(S.out) / "unsw_epochs.json"
     if S.unsw_epochs == "auto" and p.exists():
         st["unsw_epochs"] = json.loads(p.read_text(encoding="utf-8"))["chosen"]
+    (_abs(S.out)).mkdir(parents=True, exist_ok=True)
+    (_abs(S.out) / "RUN_ID").write_text(RUN_ID, encoding="utf-8")
     R = Runner(S, log)
     log(f"runner: phases {S.phases}, seeds {S.seeds}, {S.n_parallel} workers x {S.threads} threads, "
         f"GPUs {S.gpus or 'none (CPU)'}, budget {S.budget_h} h (hard stop {S.hard_stop_h} h)")
@@ -527,6 +581,9 @@ def run_all(S: Settings, log=print) -> dict:
         rest = [p for p in ALL_PHASES if p in S.phases and p not in ("baseline", "grid")]
         if rest and not R.stopped:
             jobs = [j for ph in rest for j in build_phase(ph, S, st)]       # one queue, priority = phase order
+            # jobs that must train a new 800-epoch UNSW initial model (~55 min) go first, so they never form the tail
+            jobs.sort(key=lambda j: 0 if (j.ds == "unsw" and j.ckpt is not None and not j.ckpt.exists()
+                                          and not j.out.exists()) else 1)
             counts = {ph: sum(j.phase == ph for j in jobs) for ph in rest}
             log(f"\n=== phases {', '.join(f'{k} ({v})' for k, v in counts.items())}: {len(jobs)} jobs in one queue ===")
             R.execute(jobs)

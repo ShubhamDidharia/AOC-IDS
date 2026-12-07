@@ -177,6 +177,20 @@ def main(argv=None):
         md += [f"**Hyperparameters (§7.3 grid, stream ground truth only):** {w['chosen']}"
                + ("" if w.get("from_grid") else " — no grid config reached A0's stream F1, SPEC defaults kept")
                + f" ({w.get('n_configs')} configs, seeds {w.get('seeds')}, stream_limit {w.get('stream_limit') or 'full'}).", ""]
+    prev = res / "previous" / "run2"            # run 2 = the SPEC 1-D mixture head (kept by kaggle_runner.import_results)
+    if prev.is_dir() and not a.smoke:
+        P = load(str(prev), "")
+        rows = []
+        for ds in ("nsl", "unsw"):
+            for arm in ("A3", "A5"):
+                old, new = P.get((arm, ds, "", "none"), []), G.get((arm, ds, "", "none"), [])
+                if new:
+                    rows.append(f"| {ds.upper()} | {arm} | " + " | ".join(
+                        f"{fmt([value(r, k) for r in old])} → {fmt([value(r, k) for r in new])}"
+                        for k in ("acc", "f1", "fpr")) + " |")
+        if rows:
+            md += ["## Decision head: run 2 (SPEC 1-D mixture) → run 3 (X0 probe), test set", "",
+                   "| dataset | arm | accuracy | F1 | FPR |", "|---|---|---|---|---|"] + rows + [""]
     md += ["Runs per column: " + "; ".join(notes) + ".", "",
            "Full ablation (A0–A6), paired tests, §9 criteria, shift streams and deviations: `results/tables/main.md`."]
     out = ROOT / a.out if not Path(a.out).is_absolute() else Path(a.out)

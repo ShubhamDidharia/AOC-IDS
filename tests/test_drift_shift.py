@@ -43,6 +43,27 @@ def test_ema_absorbs_shift_but_frozen_stays_high():
     assert len(mon.hist) == 3 and abs(out[-1]["D_t"] - np.mean(list(mon.hist))) < 1e-12
 
 
+def test_absorbing_a_biased_subset_locks_up_but_pred_normal_absorb_does_not():
+    """--psi_absorb (DEVIATION 2026-12-07): on an UNSHIFTED stream, absorbing only the 'accepted' core
+    (|v| small, tails sent to Quarantine) drives PSI_ema past drift_hi's ramp, and once Accept stops nothing is
+    absorbed again; absorbing all predicted normals keeps D_t at sampling noise."""
+    rng = np.random.default_rng(4)
+    ref = rng.normal(size=(10000, 4))
+    for mode, expect_lock in (("accepted", True), ("pred_normal", False)):
+        mon, d = DriftMonitor(), []
+        locked = False
+        for _ in range(20):
+            b = rng.normal(size=(900, 4))              # same distribution every round: no drift
+            o = mon.step(ref, b)
+            d.append(o["D_t"])
+            locked = locked or o["D_t"] > 0.10         # drift_hi > 0 -> Accept strength capped
+            acc = b[np.abs(b).max(1) < 1.5] if not locked else b[:0]
+            mon.absorb(acc if mode == "accepted" else b)
+        assert (max(d[5:]) > 0.10) == expect_lock, (mode, d)
+        if not expect_lock:
+            assert max(d) < 0.05
+
+
 def test_no_predicted_normals_is_skipped():
     mon = DriftMonitor()
     o = mon.step(np.random.default_rng(2).normal(size=(500, 2)), np.zeros((0, 2)))

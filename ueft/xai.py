@@ -45,6 +45,9 @@ def z_torch(model, x: torch.Tensor, protos, fits: dict) -> torch.Tensor:
         c = torch.as_tensor(protos.cents[b], dtype=torch.float64, device=v.device)
         s = (v @ c.T).max(dim=1).values          # gradient of the arg-max prototype (straight-through)
         f = fits[b]
+        if f.get("kind") == "probe":                 # run-3 probe decision: linear in the embedding
+            out.append(v @ torch.as_tensor(f["w"], dtype=torch.float64, device=v.device) + f["c"])
+            continue
         out.append(np.log(f["pi_a"]) + _log_normal(s, f["mu_a"], f["sd_a"])
                    - np.log(f["pi_n"]) - _log_normal(s, f["mu_n"], f["sd_n"]))
     return (out[0] + out[1]) / 2.0

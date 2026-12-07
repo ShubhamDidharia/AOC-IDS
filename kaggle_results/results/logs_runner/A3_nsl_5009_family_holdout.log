@@ -1,0 +1,55 @@
+[seed 5009] shift family_holdout: |X0|=24993, injected rows=794 (2nd half)
+[seed 5009] loaded initial checkpoint ckpt/nsl_5009_e4_family_holdout.pt
+[seed 5009] prototypes: K={'en': 1, 'de': 1} silhouette={'en': {}, 'de': {}}
+[seed 5009] round 0: n=2000 pl_prec=0.7578 pl_fpr=0.2787 A/Q/R=0.76/0.18/0.06 acc_prec=0.9935 pool=26515 3.8s
+[seed 5009] round 1: n=2000 pl_prec=0.7800 pl_fpr=0.2446 A/Q/R=0.78/0.15/0.07 acc_prec=0.9885 pool=28092 3.6s
+[seed 5009] round 2: n=2000 pl_prec=0.7757 pl_fpr=0.2531 A/Q/R=0.77/0.11/0.12 acc_prec=0.9896 pool=29638 4.1s
+[seed 5009] round 3: n=2000 pl_prec=0.7464 pl_fpr=0.2762 A/Q/R=0.77/0.07/0.16 acc_prec=0.9909 pool=31211 4.1s
+[seed 5009] round 4: n=2000 pl_prec=0.7554 pl_fpr=0.2895 A/Q/R=0.78/0.06/0.16 acc_prec=0.9871 pool=32849 4.1s
+[seed 5009] round 5: n=2000 pl_prec=0.7819 pl_fpr=0.2343 A/Q/R=0.80/0.05/0.14 acc_prec=0.9893 pool=34514 4.4s
+[seed 5009] round 6: n=2000 pl_prec=0.7772 pl_fpr=0.2405 A/Q/R=0.80/0.06/0.14 acc_prec=0.987 pool=36175 4.4s
+[seed 5009] round 7: n=2000 pl_prec=0.8117 pl_fpr=0.1996 A/Q/R=0.84/0.05/0.11 acc_prec=0.9965 pool=37887 4.4s
+[seed 5009] round 8: n=2000 pl_prec=0.7998 pl_fpr=0.2128 A/Q/R=0.84/0.04/0.12 acc_prec=0.985 pool=39593 4.4s
+[seed 5009] round 9: n=2000 pl_prec=0.7932 pl_fpr=0.2123 A/Q/R=0.82/0.05/0.12 acc_prec=0.9855 pool=41251 5.1s
+[seed 5009] round 10: n=2000 pl_prec=0.7952 pl_fpr=0.2082 A/Q/R=0.84/0.04/0.12 acc_prec=0.9893 pool=42940 4.8s
+[seed 5009] round 11: n=2000 pl_prec=0.7839 pl_fpr=0.2060 A/Q/R=0.84/0.04/0.12 acc_prec=0.9914 pool=44620 5.5s
+[seed 5009] round 12: n=2000 pl_prec=0.7708 pl_fpr=0.2582 A/Q/R=0.81/0.04/0.14 acc_prec=0.9943 pool=46258 5.3s
+[seed 5009] round 13: n=2000 pl_prec=0.7617 pl_fpr=0.2658 A/Q/R=0.82/0.03/0.15 acc_prec=0.9955 pool=47918 5.8s
+[seed 5009] round 14: n=2000 pl_prec=0.7519 pl_fpr=0.2722 A/Q/R=0.82/0.04/0.14 acc_prec=0.9886 pool=49559 6.2s
+[seed 5009] round 15: n=2000 pl_prec=0.7262 pl_fpr=0.2966 A/Q/R=0.80/0.04/0.17 acc_prec=0.9988 pool=51159 5.9s
+[seed 5009] round 16: n=2000 pl_prec=0.7241 pl_fpr=0.3053 A/Q/R=0.79/0.05/0.16 acc_prec=0.9976 pool=52740 6.6s
+[seed 5009] round 17: n=2000 pl_prec=0.7398 pl_fpr=0.3032 A/Q/R=0.80/0.05/0.15 acc_prec=0.9921 pool=54339 6.5s
+[seed 5009] round 18: n=2000 pl_prec=0.7472 pl_fpr=0.2936 A/Q/R=0.81/0.07/0.12 acc_prec=0.9955 pool=55955 6.6s
+[seed 5009] round 19: n=2000 pl_prec=0.7490 pl_fpr=0.3021 A/Q/R=0.81/0.07/0.12 acc_prec=0.9945 pool=57585 7.4s
+[seed 5009] round 20: n=2000 pl_prec=0.7246 pl_fpr=0.3030 A/Q/R=0.80/0.08/0.13 acc_prec=0.9953 pool=59181 6.8s
+[seed 5009] round 21: n=2000 pl_prec=0.7253 pl_fpr=0.3135 A/Q/R=0.79/0.10/0.11 acc_prec=0.9977 pool=60776 7.0s
+[seed 5009] round 22: n=2000 pl_prec=0.7524 pl_fpr=0.2986 A/Q/R=0.81/0.09/0.10 acc_prec=0.9967 pool=62396 7.9s
+[seed 5009] round 23: n=2000 pl_prec=0.7611 pl_fpr=0.2727 A/Q/R=0.82/0.12/0.06 acc_prec=0.9967 pool=64087 7.5s
+[seed 5009] round 24: n=2000 pl_prec=0.7436 pl_fpr=0.2886 A/Q/R=0.82/0.12/0.06 acc_prec=0.9944 pool=65732 7.8s
+[seed 5009] round 25: n=2000 pl_prec=0.7432 pl_fpr=0.3214 A/Q/R=0.79/0.15/0.06 acc_prec=0.9967 tag_n=37 tag_pred_attack=0.973 pool=67317 8.8s
+[seed 5009] round 26: n=2000 pl_prec=0.7596 pl_fpr=0.2766 A/Q/R=0.81/0.13/0.06 acc_prec=0.9921 tag_n=26 tag_pred_attack=0.962 pool=68941 8.4s
+[seed 5009] round 27: n=2000 pl_prec=0.7888 pl_fpr=0.2640 A/Q/R=0.82/0.12/0.06 acc_prec=0.9989 tag_n=34 tag_pred_attack=0.912 pool=70582 8.4s
+[seed 5009] round 28: n=2000 pl_prec=0.7457 pl_fpr=0.2932 A/Q/R=0.79/0.14/0.07 acc_prec=0.9988 tag_n=25 tag_pred_attack=0.880 pool=72168 8.6s
+[seed 5009] round 29: n=2000 pl_prec=0.7626 pl_fpr=0.2788 A/Q/R=0.79/0.12/0.09 acc_prec=0.9988 tag_n=38 tag_pred_attack=1.000 pool=73759 9.0s
+[seed 5009] round 30: n=2000 pl_prec=0.7630 pl_fpr=0.2613 A/Q/R=0.80/0.12/0.08 acc_prec=1.0 tag_n=36 tag_pred_attack=1.000 pool=75375 8.2s
+[seed 5009] round 31: n=2000 pl_prec=0.7663 pl_fpr=0.2614 A/Q/R=0.80/0.11/0.09 acc_prec=0.9964 tag_n=37 tag_pred_attack=0.919 pool=76986 8.7s
+[seed 5009] round 32: n=2000 pl_prec=0.7600 pl_fpr=0.2672 A/Q/R=0.80/0.10/0.09 acc_prec=1.0 tag_n=36 tag_pred_attack=0.917 pool=78594 9.8s
+[seed 5009] round 33: n=2000 pl_prec=0.7634 pl_fpr=0.2714 A/Q/R=0.80/0.12/0.08 acc_prec=1.0 tag_n=26 tag_pred_attack=0.923 pool=80193 8.6s
+[seed 5009] round 34: n=2000 pl_prec=0.7711 pl_fpr=0.2652 A/Q/R=0.81/0.10/0.10 acc_prec=1.0 tag_n=35 tag_pred_attack=0.971 pool=81810 9.6s
+[seed 5009] round 35: n=2000 pl_prec=0.7885 pl_fpr=0.2365 A/Q/R=0.81/0.10/0.09 acc_prec=0.9988 tag_n=27 tag_pred_attack=0.889 pool=83429 11.1s
+[seed 5009] round 36: n=2000 pl_prec=0.8102 pl_fpr=0.2021 A/Q/R=0.81/0.09/0.10 acc_prec=0.9988 tag_n=33 tag_pred_attack=0.909 pool=85062 10.3s
+[seed 5009] round 37: n=2000 pl_prec=0.7831 pl_fpr=0.2505 A/Q/R=0.82/0.10/0.08 acc_prec=0.9966 tag_n=33 tag_pred_attack=0.939 pool=86702 12.1s
+[seed 5009] round 38: n=2000 pl_prec=0.7758 pl_fpr=0.2593 A/Q/R=0.80/0.11/0.09 acc_prec=0.9977 tag_n=41 tag_pred_attack=0.927 pool=88311 12.2s
+[seed 5009] round 39: n=2000 pl_prec=0.7761 pl_fpr=0.2493 A/Q/R=0.81/0.11/0.09 acc_prec=1.0 tag_n=31 tag_pred_attack=0.839 pool=89932 11.5s
+[seed 5009] round 40: n=2000 pl_prec=0.7957 pl_fpr=0.2248 A/Q/R=0.82/0.12/0.06 acc_prec=0.9989 tag_n=29 tag_pred_attack=0.862 pool=91579 11.6s
+[seed 5009] round 41: n=2000 pl_prec=0.7877 pl_fpr=0.2488 A/Q/R=0.81/0.11/0.07 acc_prec=0.9978 tag_n=32 tag_pred_attack=0.875 pool=93223 12.5s
+[seed 5009] round 42: n=2000 pl_prec=0.8059 pl_fpr=0.2208 A/Q/R=0.84/0.10/0.06 acc_prec=0.9967 tag_n=26 tag_pred_attack=0.846 pool=94913 12.7s
+[seed 5009] round 43: n=2000 pl_prec=0.7774 pl_fpr=0.2396 A/Q/R=0.82/0.12/0.06 acc_prec=0.9954 tag_n=22 tag_pred_attack=0.818 pool=96565 13.1s
+[seed 5009] round 44: n=2000 pl_prec=0.8505 pl_fpr=0.1463 A/Q/R=0.82/0.09/0.09 acc_prec=0.9977 tag_n=35 tag_pred_attack=0.200 pool=98206 12.2s
+[seed 5009] round 45: n=2000 pl_prec=0.7953 pl_fpr=0.2142 A/Q/R=0.83/0.10/0.06 acc_prec=0.9988 tag_n=31 tag_pred_attack=0.839 pool=99902 13.6s
+[seed 5009] round 46: n=2000 pl_prec=0.8138 pl_fpr=0.2065 A/Q/R=0.84/0.10/0.06 acc_prec=0.9955 tag_n=28 tag_pred_attack=0.786 pool=101601 14.8s
+[seed 5009] round 47: n=2000 pl_prec=0.8097 pl_fpr=0.2289 A/Q/R=0.83/0.09/0.07 acc_prec=0.9989 tag_n=27 tag_pred_attack=0.926 pool=103272 13.4s
+[seed 5009] round 48: n=2000 pl_prec=0.7926 pl_fpr=0.2228 A/Q/R=0.84/0.11/0.06 acc_prec=0.9943 tag_n=31 tag_pred_attack=0.903 pool=104972 16.1s
+[seed 5009] round 49: n=2000 pl_prec=0.8005 pl_fpr=0.2270 A/Q/R=0.84/0.11/0.05 acc_prec=0.9955 tag_n=25 tag_pred_attack=0.960 pool=106645 14.7s
+[seed 5009] round 50: n=779 pl_prec=0.8061 pl_fpr=0.2203 A/Q/R=0.83/0.11/0.06 acc_prec=0.9971 tag_n=13 tag_pred_attack=0.615 pool=107296 14.3s
+[seed 5009] TEST acc=0.8825 f1=0.9016 fpr=0.2011 auroc=0.9200 ece=0.0993 -> /kaggle/working/AOC-IDS/results/A3_nsl_5009_family_holdout.json

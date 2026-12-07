@@ -1,0 +1,8 @@
+{
+ "chosen": 800,
+ "scores": {
+  "800": {"n": 5, "acc": 89.51, "f1": 90.07},
+  "300": {"n": 5, "acc": 88.44, "f1": 89.61}
+ },
+ "source": "Kaggle run 2026-12-06 (T4 x2): A0 UNSW, seeds 5009-5013, full stream, at 800 and 300 initial epochs; values from the runner log (result files of that session were lost). SPEC §2 G9: 800 is closer to the paper (89.19 / 90.14), and it is the README command."
+}

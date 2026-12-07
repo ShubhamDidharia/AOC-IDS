@@ -27,7 +27,7 @@ from .buffer import StratifiedReservoir
 from .drift import AnchorReservoir, DriftMonitor
 from . import calibration as cal
 from .evidence import MahalanobisNovelty, evidence_vector
-from .head import apply_posterior, fit_posterior, legacy_head
+from .head import apply_posterior, fit_posterior, fit_probe, legacy_head, loggable_fits
 from .metrics import ece_confidence, final_metrics, minmax, pseudo_label_metrics
 from .prototypes import Prototypes, assign, embed, mode_service_table
 from .triage import ACCEPT, QUARANTINE, REVIEW, TriageParams, triage
@@ -46,6 +46,7 @@ class OnlineState:
     ckpt_loaded: bool = False
     sec_initial: float = 0.0
     protos: Prototypes | None = None   # C1 (posterior head only)
+    probe_models: dict | None = None   # --decision probe: per-branch logistic models (warm start)
     proto_info: dict = field(default_factory=dict)
     stream_conf: list = field(default_factory=list)      # C3 logging: conf / correctness on the stream
     stream_correct: list = field(default_factory=list)
@@ -116,6 +117,11 @@ def _set_rng_state(st):
             torch.cuda.set_rng_state(s, i)
 
 
+def _loggable(head_log: dict) -> dict:
+    """Round log without probe weight vectors (JSON-friendly)."""
+    return {**head_log, "fits": loggable_fits(head_log["fits"])} if "fits" in head_log else head_log
+
+
 def _x0_normal(st: OnlineState) -> torch.Tensor:
     return st.x0[(st.y0 == 0).squeeze()]
 
@@ -136,7 +142,11 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
     v_anchor = embed(model, x_anchor)       # anchor pool P_t = X0 normals ∪ anchor reservoir (§4.1, §4.5)
     st.v_x0n_en = v_anchor["en"][:len(x0n)]
     moved = st.protos.update(v_anchor)
-    fits = fit_posterior(st.protos, model, st.x_pool, st.y_det, fix_pi=cfg.fix_pi)
+    if cfg.decision == "probe":   # DEVIATION (run 3): logistic probe per branch on X0 (true labels), see head.py
+        fits, st.probe_models = fit_probe(embed(model, st.x0), st.y0, cfg.target_recall, st.probe_models,
+                                            target_fpr=cfg.target_fpr)
+    else:
+        fits = fit_posterior(st.protos, model, st.x_pool, st.y_det, fix_pi=cfg.fix_pi, tied=cfg.head_var == "tied")
     out = apply_posterior(st.protos, fits, model, x)
     hist = np.bincount(out["mode_en"], minlength=st.protos.k["en"]).tolist()
     hlog = {"K": dict(st.protos.k), "proto_cos_old_new": moved, "fits": fits, "mode_hist_en": hist}
@@ -320,8 +330,8 @@ def _triage_round(cfg: Config, st: OnlineState, xb, yb, device):
 
     # --- C5: EMA reference absorbs accepted normals; anchor reservoir takes the safest of them
     acc_n = acc[pred_all[acc] == 0] if len(acc) else acc
-    if st.drift is not None:
-        st.drift.absorb(out_all["v_en"][acc_n])
+    if st.drift is not None:   # --psi_absorb pred_normal (DEVIATION, ueft/drift.py): same population as step()
+        st.drift.absorb(out_all["v_en"][pn] if cfg.psi_absorb == "pred_normal" else out_all["v_en"][acc_n])
     n_anchor = 0
     if st.reservoir is not None and len(acc_n):
         safe = acc_n[(out_all["conf"][acc_n] >= 0.9) & (tri["m"]["nov_hi"][acc_n] == 0)]
@@ -494,7 +504,7 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
                 shift_log["tag_accept_acc"] = float((p_np[ta] == yb.numpy()[ta]).mean()) if ta.any() else None
         rec = {"t": t, "n_stream": int(len(xb)), **pl, "flip_n": num_zero,
                "D_t": None, "psi_frozen": None,
-               **tlog, "T": None, **head_log, **sig, **shift_log,
+               **tlog, "T": None, **_loggable(head_log), **sig, **shift_log,
                "pool_size": int(len(st.x_pool)),
                "sec": time.time() - t_round}
         st.rounds.append(rec)
@@ -545,5 +555,5 @@ def final_eval(cfg: Config, st: OnlineState, x_test, y_test, device, family=None
     if mode_mask is not None and mode_mask.any():
         fm["mode_n"] = int(mode_mask.sum())
         fm["mode_fpr"] = float(out["pred"].numpy()[mode_mask].mean())
-    fm["head"] = {k: v for k, v in head_log.items() if k != "proto_cos_old_new"}
+    fm["head"] = {k: v for k, v in _loggable(head_log).items() if k != "proto_cos_old_new"}
     return fm, out

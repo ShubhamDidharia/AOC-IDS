@@ -29,6 +29,30 @@ def test_em_recovers_known_parameters():
     assert f2["pi_a"] == 0.5 and f2["sd_a"] >= 1e-4 and f2["sd_n"] >= 1e-4
 
 
+def test_em_tied_sigma():
+    """--head_var tied (DEVIATION 2026-12-07): one shared σ; recovers equal-variance data and gives a single
+    threshold (log-odds monotone in the score) on UNSW-like data where free σ collapses the normal band."""
+    rng = np.random.default_rng(1)
+    n = 40_000
+    is_a = rng.random(n) < 0.4
+    s = np.where(is_a, rng.normal(0.6, 0.08, n), rng.normal(0.9, 0.08, n))
+    fit = em_two_gauss(s, is_a.astype(int), tied=True)
+    assert fit["sd_a"] == fit["sd_n"]
+    for k, v in {"mu_a": 0.6, "mu_n": 0.9, "sd_n": 0.08, "pi_a": 0.4}.items():
+        assert abs(fit[k] - v) < 0.02, (k, fit[k])
+    # UNSW-like: 75 % of normals in a very tight cluster, 25 % in a wide one overlapping attacks
+    m = rng.random(n)
+    norm_s = np.where(m < 0.75, rng.normal(0.9975, 0.0007, n), rng.normal(0.81, 0.03, n))
+    att_s = rng.normal(0.62, 0.12, n)
+    s = np.r_[norm_s, att_s]
+    y = np.r_[np.zeros(n, int), np.ones(n, int)]
+    grid = np.linspace(0.3, 1.0, 701)
+    lo = log_odds_attack(grid, em_two_gauss(s, y, tied=True))
+    assert np.all(np.diff(lo) <= 1e-9)                                 # higher score -> more normal
+    fpr = lambda f: float((log_odds_attack(norm_s, f) > 0).mean())     # noqa: E731
+    assert fpr(em_two_gauss(s, y, tied=True)) < fpr(em_two_gauss(s, y))
+
+
 def test_log_odds_matches_density_ratio():
     fit = {"mu_a": 0.3, "sd_a": 0.1, "pi_a": 0.5, "mu_n": 0.9, "sd_n": 0.05, "pi_n": 0.5}
     s = np.linspace(0, 1, 101)
@@ -92,3 +116,27 @@ def test_k1_posterior_fixed_pi_matches_legacy(small_model):
     for b in ("en", "de"):
         agree = (leg[f"pred_{b}"] == post[f"pred_{b}"]).mean()
         assert agree >= 0.99, (b, agree)
+
+
+def test_probe_target_recall_and_logging():
+    """--decision probe: X0 attack recall at the threshold equals target_recall; 0 = the probe's own threshold;
+    warm start reuses the models; round logs drop the weight vectors."""
+    from ueft.head import branch_logit, fit_probe, loggable_fits
+    rng = np.random.default_rng(3)
+    n, d = 4000, 8
+    y = (rng.random(n) < 0.45).astype(int)
+    v = {b: l2n(rng.normal(size=(n, d)) + np.outer(y, np.ones(d)) * (0.8 if b == "en" else 0.5)) for b in ("en", "de")}
+    for r in (0.95, 0.98):
+        fits, models = fit_probe(v, y, target_recall=r)
+        z = (branch_logit(None, v["en"], fits["en"]) + branch_logit(None, v["de"], fits["de"])) / 2
+        assert abs((z[y == 1] > 0).mean() - r) < 0.005 and abs(fits["en"]["x0_recall"] - r) < 0.005
+        assert fits["en"]["x0_fpr"] == fits["de"]["x0_fpr"] and fits["en"]["offset"] == fits["de"]["offset"]
+    ff, _ = fit_probe(v, y, target_recall=0.95, target_fpr=0.02)          # FPR budget wins
+    zf = (branch_logit(None, v["en"], ff["en"]) + branch_logit(None, v["de"], ff["de"])) / 2
+    assert abs((zf[y == 0] > 0).mean() - 0.02) < 0.003 and abs(ff["en"]["x0_fpr"] - 0.02) < 0.003
+    f0, m0 = fit_probe(v, y, target_recall=0.0)
+    assert f0["en"]["offset"] == 0.0
+    f1, m1 = fit_probe(v, y, target_recall=0.0, models=m0)
+    assert m1["en"] is m0["en"]                                   # warm start: same estimator object
+    lf = loggable_fits(f1)
+    assert "w" not in lf["en"] and "c" not in lf["en"] and lf["en"]["kind"] == "probe"

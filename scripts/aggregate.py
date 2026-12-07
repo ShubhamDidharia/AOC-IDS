@@ -41,6 +41,8 @@ def load(results: str, smoke: str, filt: str = "") -> dict:
         if (smoke and not p.stem.endswith(smoke)) or (not smoke and "_smoke" in p.name) or filt not in p.name:
             continue
         r = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(r, dict) or "config" not in r or "final" not in r:
+            continue                                                    # not a run file (e.g. unsw_epochs.json)
         c, f = r["config"], r["final"]
         f = {**f, **from_counts(f["tp"], f["fp"], f["tn"], f["fn"])}
         groups[(c["arm"], c["dataset"], c.get("tag", ""), c.get("shift", "none"))].append(
@@ -89,12 +91,13 @@ def main_tables(G) -> list[str]:
                     + [ms([r["final"].get("sec_total") for r in runs], 1.0, 0)])
     out += table(["arm", "dataset", "n"] + [h for _, h in COLS] + ["seconds"], rows)
 
-    out += ["", "## 2. Per-family recall (NSL test set, %)", ""]
     rows = [[arm, str(len(runs))] + [ms([(r["final"].get("per_family_recall") or {}).get(f) for r in runs]) for f in FAMILIES]
             for (arm, ds, _, _), runs in sorted(static.items()) if ds == "nsl"]
-    out += table(["arm", "n"] + FAMILIES, rows)
-    out += ["", "Seen vs unseen (zero-day) recall cannot be split: the provided files carry only `labels5` (no attack "
-            "names). §5 reports a proxy from the S2 attack-family holdout stream."]
+    if rows:                                 # NSL only (run 3 is UNSW-only)
+        out += ["", "## 2. Per-family recall (NSL test set, %)", ""]
+        out += table(["arm", "n"] + FAMILIES, rows)
+        out += ["", "Seen vs unseen (zero-day) recall cannot be split: the provided files carry only `labels5` (no "
+                "attack names). §5 reports a proxy from the S2 attack-family holdout stream."]
 
     out += ["", "## 3. Stream: pseudo-label quality, triage, cost", "",
             "PL prec = precision of all stream predictions vs stream ground truth (A0/A1: before flipping). "

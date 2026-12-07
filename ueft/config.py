@@ -27,6 +27,12 @@ class Config:
     calibrate: bool = False         # SPEC §4.3 C3 (posterior head only)
     calib: str = "single"           # single = SPEC §4.3; classwise = DEVIATION (T_n, T_a), see calibration.py
     fix_pi: float | None = None     # DEVIATION (user decision 2026-12-06): fix EM π_attack (e.g. 0.5); None = SPEC (free π)
+    head_var: str = "free"          # free = SPEC §4.1 (σ per component); tied = DEVIATION (user decision
+                                    # 2026-12-07): one shared σ, see ueft/head.py em_two_gauss
+    decision: str = "mixture"       # mixture = SPEC §4.1 (1-D EM); probe = DEVIATION (run 3, user decision
+                                    # 2026-12-07): logistic probe per branch on X0, see ueft/head.py
+    target_recall: float = 0.0      # probe only: X0 attack recall at the threshold (0 = probe's p > 0.5)
+    target_fpr: float = 0.0         # probe only: FPR on the X0 normals at the threshold (> 0 overrides target_recall)
     triage: bool = False            # SPEC §4.4 C4 (forces flip_percent = 0)
     tau_acc: float = 0.5            # ✱ SPEC §4.4 / §7.3 grid
     conf_hi_a: float = 0.6          # ✱ SPEC §4.4 / §7.3 grid
@@ -39,6 +45,7 @@ class Config:
     buffer: str = "unbounded"       # SPEC §4.6 C6: unbounded | reservoir
     buffer_mult: float = 3.0        # ✱ SPEC §4.6 N_max = buffer_mult · |X0| (grid §7.3)
     drift_scope: str = "pred_normal"  # pred_normal = SPEC; both = DEVIATION: + whole-batch channel (ueft/drift.py)
+    psi_absorb: str = "accepted"    # accepted = SPEC; pred_normal = DEVIATION: EMA ref absorbs all predicted normals
     scaler: str = "per_split"       # SPEC §2 G7
     shift: str = "none"             # SPEC §7.2: none | benign_holdout (S1) | family_holdout (S2, NSL)
     # run management
@@ -49,6 +56,7 @@ class Config:
     use_ckpt: bool = True
     out: str = "results"
     verbose: bool = False
+    stream_only: bool = False       # tuning runs: skip the test evaluation entirely (SPEC §7.3)
     skip_existing: bool = False     # run.py: skip seeds whose result JSON exists (resume long batches)
 
     def to_dict(self) -> dict:
@@ -56,30 +64,35 @@ class Config:
 
 
 # Ablation presets (SPEC §5). Only arms whose components exist are listed.
+# Run 3 (DEVIATION, user decision 2026-12-07): A1-A6 use the probe decision (ueft/head.py) instead of the 1-D
+# mixture. PROBE_R frozen by the pre-registered rule (SPEC §7.3 metric: lowest pooled stream FPR among r with stream
+# F1 >= A0's) on tuning seeds 101/102, NSL, full streams, --stream_only (no test evaluation); tuning/summary.md:
+# A0 F1 86.30 / FPR 25.72; r 0.95: 96.93 / 0.86; r 0.97: 96.57 / 3.34; r 0.98: 95.04 / 7.08. Reused on UNSW.
+PROBE = dict(decision="probe", target_recall=0.95)
 PRESETS: dict[str, dict] = {
     "A0": dict(head="legacy", prototypes="1"),     # AOC-IDS reproduced (flip on)
     # A1 = posterior head (flip on). Phase 1 FALLBACK (SPEC §6, user decision 2026-12-06): K = 1, because
     # K = auto raised test FPR on the dev runs (results/PROGRESS.md). K = auto stays available via
     # `--prototypes auto` (dev results tagged 'kauto'). Later arms built on A1 (A3+) inherit K = 1.
-    "A1": dict(head="posterior", prototypes="1"),
+    "A1": dict(head="posterior", prototypes="1", **PROBE),
     # Gated arms use --calib classwise (user decision 2026-12-06, results/PROGRESS.md Phase 2).
     # A2 = gate only, single centroid. A3 = A1 + gate; with the Phase 1 K = 1 fallback A3 has the
     # same flags as A2 (kept as a separate name so tables line up with SPEC §5).
-    "A2": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+    "A2": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0),
-    "A3": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+    "A3": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0),
-    "A4": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+    "A4": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
-               drift_scope="both"),
-    "A5": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+               drift_scope="both", psi_absorb="pred_normal"),
+    "A5": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
-               drift_scope="both", buffer="reservoir", buffer_mult=0.2),
+               drift_scope="both", psi_absorb="pred_normal", buffer="reservoir", buffer_mult=0.2),
     # A5 buffer_mult = 0.2: DEVIATION (user decision 2026-12-06). The spec cap 3·|X0| only binds around
     # round 50 of 51 on NSL, so per-round cost could not stay flat (results/PROGRESS.md, Phase 5).
-    "A6": dict(head="posterior", prototypes="1", evidence=True, calibrate=True, calib="classwise",
+    "A6": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
-               drift_scope="both", buffer="reservoir", buffer_mult=0.2, xai="gate"),
+               drift_scope="both", psi_absorb="pred_normal", buffer="reservoir", buffer_mult=0.2, xai="gate"),
 }
 
 
@@ -115,6 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibrate", action="store_const", const=True, default=None)
     p.add_argument("--calib", choices=["single", "classwise"], default=None)
     p.add_argument("--fix_pi", type=float, default=None)
+    p.add_argument("--head_var", choices=["free", "tied"], default=None)
+    p.add_argument("--decision", choices=["mixture", "probe"], default=None)
+    p.add_argument("--target_recall", type=float, default=None)
+    p.add_argument("--target_fpr", type=float, default=None)
     p.add_argument("--triage", action="store_const", const=True, default=None)
     p.add_argument("--tau_acc", type=float, default=None)
     p.add_argument("--conf_hi_a", type=float, default=None)
@@ -126,6 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor_track", action="store_const", const=True, default=None)
     p.add_argument("--psi_ref", choices=["all_x0n", "pred_normal"], default=None)
     p.add_argument("--drift_scope", choices=["pred_normal", "both"], default=None)
+    p.add_argument("--psi_absorb", choices=["accepted", "pred_normal"], default=None)
     p.add_argument("--buffer", choices=["unbounded", "reservoir"], default=None)
     p.add_argument("--xai", choices=["off", "explain", "gate"], default=None)
     p.add_argument("--buffer_mult", type=float, default=None)
@@ -137,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=str, default=None)
     p.add_argument("--verbose", action="store_const", const=True, default=None)
     p.add_argument("--skip_existing", action="store_const", const=True, default=None)
+    p.add_argument("--stream_only", action="store_const", const=True, default=None)
     return p
 
 
