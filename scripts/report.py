@@ -77,11 +77,11 @@ def headline(G: dict, orig: dict, ds: str, n_note: list) -> tuple[list[str], lis
         return [], []
     for a, _ in ARMS:
         n_note.append(f"{ds.upper()} {a}: n = {len(runs[a])}")
-    hdr = ["Metric (%, test set)", "AOC-IDS paper", "AOC-IDS original code"] + [lab for _, lab in ARMS] + \
-          ["Δ A5 − A0 (pp)", "p (Wilcoxon)"]
+    o = orig.get(ds, {})          # the unmodified-script column is shown only if that run exists
+    hdr = ["Metric (%, test set)", "AOC-IDS paper"] + (["AOC-IDS original code"] if o else []) + \
+          [lab for _, lab in ARMS] + ["Δ A5 − A0 (pp)", "p (Wilcoxon)"]
     lines = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
     csv_rows = []
-    o = orig.get(ds, {})
     for key, label, src, lower in METRICS:
         paper = PAPER[ds].get(key)
         pcell = "–" if paper is None else (f"≈ {paper:.1f}" if key == "fpr" else f"{paper:.2f}")
@@ -94,7 +94,7 @@ def headline(G: dict, orig: dict, ds: str, n_note: list) -> tuple[list[str], lis
         dcell = f"{d.mean():+.2f}" + (" ✓" if len(d) and ((d.mean() < 0) == lower) and abs(d.mean()) > 0 else "") \
             if len(d) else "–"
         p = wilcoxon_p(d) if len(d) else np.nan
-        lines.append(f"| {label} | {pcell} | {ocell} | " + " | ".join(cells) + f" | {dcell} | "
+        lines.append(f"| {label} | {pcell} | " + (f"{ocell} | " if o else "") + " | ".join(cells) + f" | {dcell} | "
                      + (f"{p:.3f}" if np.isfinite(p) else "–") + " |")
         csv_rows.append({"dataset": ds, "metric": label, "paper": paper, "original_code": ocell,
                          **{lab: c for (_, lab), c in zip(ARMS, cells)}, "delta_A5_minus_A0_pp": dcell,

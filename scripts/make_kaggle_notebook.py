@@ -29,7 +29,7 @@ md(r"""
 
 This notebook runs the whole final experiment of the project (SPEC §6 Phase 7) and shows the results side by side:
 
-* **Original AOC-IDS:** the paper's numbers, the **unmodified** `online_training.py` run here, and our reproduction (arm **A0**).
+* **Original AOC-IDS:** the paper's numbers and our reproduction (arm **A0**, bit-exact with the unmodified `online_training.py` on CPU, see `tests/test_regression.py`).
 * **UEFT-IDS (modified):** core method **A3**, full method **A5**, and the ablation arms A1, A4, A6.
 
 **How to run it**
@@ -39,35 +39,37 @@ This notebook runs the whole final experiment of the project (SPEC §6 Phase 7) 
 4. **If the summary says *NOT COMPLETE*:** open the notebook again, use *Add Input → Your Work → this notebook's output*, and *Save & Run All* again. Finished runs are found and skipped, so each session continues where the previous one stopped.
 5. **Results** are at the bottom: the headline table, the full tables, and the plots. Download everything as `ueft_results.zip` from the Output tab.
 
-Rough cost: 200–250 full runs. With 3 parallel workers that is about 1–2 sessions on a T4 (the per-run times of your own runs are printed as they finish). Phases are ordered by importance, so the headline numbers come first.
+Rough cost: ~140 runs, about **4 h** on GPU T4 x2 with 4 parallel workers (per-run times are printed as runs finish). Runs are queued by importance, so the headline numbers (A0 / A3 / A5, 5 seeds, both datasets) come first; whatever does not fit `BUDGET_HOURS` is deferred, never lost: the output is saved either way.
 """)
 
 md("## 1. Settings")
 code(r"""
-import os, sys, time, json, shutil, subprocess, glob
+import os, sys, time, json, shutil, subprocess, glob, zipfile
 NB_T0 = time.time()
 
 GIT_URL       = "https://github.com/ShubhamDidharia/AOC-IDS.git"   # used only if no uploaded code dataset is found
 GIT_BRANCH    = "main"
 SEEDS         = [5009, 5010, 5011, 5012, 5013]                      # reporting seeds (SPEC §7.4)
-PHASES        = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
-RUN_ORIGINAL  = {"nsl": True, "unsw": True}   # run the unmodified online_training.py (5 seeds each; UNSW is long)
-UNSW_EPOCHS   = "auto"     # "auto" = SPEC §2 G9: run A0 with 800 and 300 initial epochs, keep the one closer to the paper
+AUX_SEEDS     = [5009, 5010, 5011]          # ablation, shift streams, analyst arm, flip sweep
+DEV_SEEDS     = [5009, 5010]                # spec settings next to the recorded deviations
+PHASES        = ["grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]   # + "baseline" to redo G9 / the unmodified script (~+3 h)
+RUN_ORIGINAL  = {"nsl": True, "unsw": True}   # only used by the optional "baseline" phase
+UNSW_EPOCHS   = 800        # SPEC §2 G9, decided on Kaggle 2026-12-06 (results/unsw_epochs.json); "auto" redoes it
 GRID_LIMIT    = 20_000     # stream rows per §7.3 grid run (0 = full stream, ~5x more grid time)
 INCLUDE_A2    = False      # A2 has the same flags as A3 after the Phase 1 K = 1 fallback (identical runs)
-SHIFT_ARMS    = ["A0", "A3", "A4", "A5"]
-N_PARALLEL    = max(1, min(3, (os.cpu_count() or 2) - 1))   # worker processes (Kaggle GPU sessions have 4 vCPUs)
+SHIFT_ARMS    = ["A0", "A3", "A4"]
+N_PARALLEL    = max(1, min(4, os.cpu_count() or 2))   # worker processes (Kaggle GPU sessions have 4 vCPUs)
 THREADS       = 1          # BLAS/OpenMP threads per worker
-BUDGET_HOURS  = 10.6       # from the start of this notebook: no new run starts if it would end after this
-HARD_STOP_H   = 11.3       # running jobs are killed here, leaving time to build the report before the 12 h limit
+BUDGET_HOURS  = 4.2        # from the start of this notebook: no new run starts if it would end after this
+HARD_STOP_H   = 4.8        # running jobs are killed here; the report and the zip are built either way
 RUN_TESTS     = True       # pytest -q (about 1-2 min) before the runs
 STREAM_LIMIT  = 0          # 0 = full streams (the real experiment). >0 only to test this notebook quickly.
 
 ON_KAGGLE = os.path.isdir("/kaggle/working")
 WORK = "/kaggle/working" if ON_KAGGLE else os.environ.get("UEFT_WORK", os.path.abspath("ueft_work"))
 if os.environ.get("UEFT_LOCAL_TEST"):        # used only to test this notebook off Kaggle
-    SEEDS, STREAM_LIMIT, GRID_LIMIT = [5009], 5568, 2000
-    RUN_ORIGINAL, RUN_TESTS, N_PARALLEL = {"nsl": False, "unsw": False}, False, 3
+    SEEDS, AUX_SEEDS, DEV_SEEDS, STREAM_LIMIT, GRID_LIMIT = [5009], [5009], [5009], 5568, 2000
+    RUN_ORIGINAL, RUN_TESTS, N_PARALLEL, UNSW_EPOCHS = {"nsl": False, "unsw": False}, False, 3, 2
     UNSW_EPOCH_OPTIONS = (2, 1)
 else:
     UNSW_EPOCH_OPTIONS = (800, 300)
@@ -139,6 +141,8 @@ def resume_from_inputs():
     n = 0
     for state in glob.glob("/kaggle/input/**/runner_state.json", recursive=True):
         prev = os.path.dirname(state)
+        if os.path.basename(prev) == "results" and not os.path.isdir(os.path.join(prev, "results")):
+            prev = os.path.dirname(prev)          # ueft_results.zip layout: results/runner_state.json
         for sub in ("results", "ckpt"):
             for f in glob.glob(os.path.join(prev, sub, "**", "*"), recursive=True):
                 if os.path.isfile(f):
@@ -170,20 +174,21 @@ Phases (each run = one seed; finished runs are skipped):
 
 | phase | what |
 |---|---|
-| baseline | unmodified `online_training.py` (NSL, UNSW), A0 on NSL, A0 on UNSW at 800 and 300 initial epochs → G9 choice |
-| grid | §7.3 grid (A5, 27 configs, tuning seeds 101/102, **stream** ground truth only) → frozen hyperparameters for all later runs |
-| core | A3, A5 on both datasets (the headline numbers) |
-| ablation | A1, A4, A6 |
-| shift | S1 benign-mode holdout (NSL, UNSW) and S2 attack-family holdout (NSL) for A0, A3, A4, A5 |
-| analyst | A4 + analyst labels (review_budget 0.10) on S1. **Uses labels**, so it is reported separately |
-| deviations | the spec's setting next to each recorded deviation |
-| sweep | A0 RandomFlip sweep (NSL) |
+| grid | §7.3 grid (A5, 27 configs, tuning seeds 101/102, 20k-row streams, **stream** ground truth only) → frozen hyperparameters for all later runs |
+| core | A0, A3, A5 on both datasets, `SEEDS` (the headline numbers) |
+| ablation | A1, A4, A6 on NSL; A1, A4 on UNSW; `AUX_SEEDS` |
+| shift | S1 benign-mode holdout and S2 attack-family holdout (NSL) for A0, A3, A4; `AUX_SEEDS` |
+| analyst | A4 + analyst labels (review_budget 0.10) on S1 NSL. **Uses labels**, so it is reported separately |
+| deviations | the spec's setting next to each recorded deviation (NSL), `DEV_SEEDS` |
+| sweep | A0 RandomFlip sweep, flip 0 / 0.1 / 0.3 (0.2 = core A0), NSL, `AUX_SEEDS` |
+
+The grid runs first (its winner feeds every later run); everything after it is one queue in the order above.
 
 Progress is printed live: one line per run that starts or finishes, plus a heartbeat every 10 minutes. Logs: `results/logs_runner/`.
 """)
 code(r"""
 import kaggle_runner as kr
-S = kr.Settings(seeds=SEEDS, phases=PHASES, run_original=RUN_ORIGINAL, unsw_epochs=UNSW_EPOCHS,
+S = kr.Settings(seeds=SEEDS, aux_seeds=AUX_SEEDS, dev_seeds=DEV_SEEDS, phases=PHASES, run_original=RUN_ORIGINAL, unsw_epochs=UNSW_EPOCHS,
                 unsw_epoch_options=UNSW_EPOCH_OPTIONS, grid_limit=GRID_LIMIT, include_a2=INCLUDE_A2,
                 shift_arms=tuple(SHIFT_ARMS), n_parallel=N_PARALLEL, threads=THREADS, gpus=GPUS,
                 budget_h=BUDGET_HOURS - (time.time() - NB_T0) / 3600,
@@ -250,7 +255,12 @@ if st["deferred"] or st["killed"] or st["failed"]:
 else:
     print("\nCOMPLETE: every requested run has a result file.")
 shutil.copy2("runner_state.json", os.path.join(REPO, "results", "runner_state.json"))
-archive = shutil.make_archive(os.path.join(WORK, "ueft_results"), "zip", REPO, "results")
+archive = os.path.join(WORK, "ueft_results.zip")   # results/ + ckpt/: also a valid resume input
+with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+    for sub in ("results", "ckpt"):
+        for f in glob.glob(os.path.join(REPO, sub, "**", "*"), recursive=True):
+            if os.path.isfile(f):
+                zf.write(f, os.path.relpath(f, REPO))
 print("results archive:", archive, f"({os.path.getsize(archive) / 1e6:.1f} MB)")
 display(FileLink(os.path.relpath(archive, os.getcwd())))
 """)

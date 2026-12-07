@@ -330,3 +330,21 @@ Loose ends from Phases 0–7 fixed; everything below is ready for the full runs.
 - **Fix:** `ueft/loop.py::_set_rng_state` moves the states back to the CPU, and restores CUDA states per visible device. The fix is RNG plumbing only; it does not change results.
 - **Tests:** new `tests/test_rng_restore.py` (CPU round trip; non-CPU state gets moved; GPU round trip runs only where CUDA exists). `pytest -q` → 41 passed, 1 skipped.
 - **Side effect of the failed run:** the grid selected "defaults, 0 configs". This is recomputed when the grid phase reruns.
+
+## Kaggle run 1 finished (2026-12-07)
+- Interactive session after the fix: 207 runs done, 20 already there, 0 failed, **16 deferred** (the time budget ran out). The deferred runs still need one more session.
+- **Notebook fix:** `ueft_results.zip` now holds `results/` + `ckpt/`. The resume cell also accepts that zip's layout (`results/runner_state.json`), so a downloaded results zip, uploaded as a Kaggle Dataset, works as resume input. Before, the zip had no checkpoints and the resume cell would not find its files.
+
+## Kaggle plan trimmed to ~4 h (2026-12-07)
+- **Why:** the first full plan needed ~10.5 h plus a second session. The interactive session holding its 7 h of results was reset before download, so those results are lost.
+- **New default plan:** about 140 runs, ~4 h on T4 x2.
+  - **No `baseline` phase.** G9 is fixed at 800 epochs from the Kaggle log (`results/unsw_epochs.json`). The unmodified-script runs are dropped; A0 is bit-exact with that script on CPU.
+  - **Core:** A0/A3/A5 × NSL + UNSW × 5 seeds. UNSW A0 is queued first, because it trains the 800-epoch initial models.
+  - **3 seeds:** ablation (A1/A4/A6 on NSL, A1/A4 on UNSW), shift (S1 + S2 on NSL, arms A0/A3/A4), analyst (NSL) and flip sweep {0, 0.1, 0.3}. Flip 0.2 is the core A0 run.
+  - **2 seeds:** deviations.
+- **Scheduler:**
+  - Only the grid is a barrier. All later phases form one priority queue, so workers no longer idle at phase tails.
+  - 4 workers instead of 3.
+  - Budget 4.2 h, hard stop 4.8 h. Deferred runs are listed by name.
+- **Report:** the "original code" column is shown only when that run exists.
+- **Tests:** `test_default_plan_size` pins the job counts.

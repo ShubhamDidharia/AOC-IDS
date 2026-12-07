@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>UEFT-IDS — Trust-gated online adaptation on AOC-IDS</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23102a30'/%3E%3Cpath d='M16 20h32M16 32h22M16 44h12' stroke='%234fc3cf' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+<script>document.documentElement.classList.add('js');</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Instrument+Serif&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: light dark;
+    --font-display: 'Instrument Serif', Georgia, serif;
+    --font-body: 'Instrument Sans', 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    --bg: #fafaf7; --surface: #eff0ec; --border: #dfe0da; --border-bright: #868a85;
+    --text: #111413; --text-dim: #545957; --accent: #0b6b78; --accent-dim: rgba(11,107,120,.12);
+    --ok: #1d7443; --risk: #a3262f; --warn: #8a5a00; --muted-bar: #b9bdb8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1111; --surface: #181c1c; --border: #283030; --border-bright: #66706f;
+      --text: #eef1ef; --text-dim: #a2aaa8; --accent: #4fc3cf; --accent-dim: rgba(79,195,207,.14);
+      --ok: #6cc492; --risk: #f2818a; --warn: #e3b25a; --muted-bar: #4a5251;
+    }
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: var(--font-body); color: var(--text); background: var(--bg); overflow: hidden; -webkit-font-smoothing: antialiased; }
+  ::selection { background: var(--accent-dim); }
+
+  /* ===== ENGINE ===== */
+  .deck { height: 100dvh; overflow-y: auto; scroll-snap-type: y mandatory; scroll-behavior: smooth; }
+  .slide {
+    height: 100dvh; scroll-snap-align: start; overflow: hidden; position: relative; isolation: isolate;
+    display: flex; flex-direction: column; justify-content: center; gap: clamp(14px, 2.2vh, 26px);
+    padding: clamp(36px, 6.5vh, 80px) clamp(32px, 8vw, 128px);
+    transition: opacity .6s cubic-bezier(.16,1,.3,1), transform .6s cubic-bezier(.16,1,.3,1);
+  }
+  .js .slide { opacity: 0; transform: translateY(32px); }
+  .slide.visible { opacity: 1; transform: none; }
+  .js .slide .reveal { opacity: 0; transform: translateY(12px); transition: opacity .5s, transform .5s; }
+  .slide.visible .reveal { opacity: 1; transform: none; }
+  .slide.visible .reveal:nth-child(2) { transition-delay: .08s; }
+  .slide.visible .reveal:nth-child(3) { transition-delay: .16s; }
+  .slide.visible .reveal:nth-child(4) { transition-delay: .24s; }
+
+  /* ===== DELIVERY CHECK ===== */
+  @media (prefers-reduced-motion: reduce) {
+    .deck { scroll-behavior: auto; }
+    .slide, .slide .reveal { opacity: 1 !important; transform: none !important; transition: none !important; }
+    .slide[data-slide-check] { outline: 4px solid var(--risk); outline-offset: -4px; }
+    .slide[data-slide-check="auto-fit"] { outline-color: var(--accent); }
+    .slide[data-slide-check]::after {
+      content: attr(data-slide-check-label); position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+      z-index: 20; padding: 6px 10px; border-radius: 4px; color: var(--bg); background: var(--risk); font: 600 12px/1.2 var(--font-mono); pointer-events: none;
+    }
+    .slide[data-slide-check="auto-fit"]::after { background: var(--accent); }
+  }
+
+  /* ===== CHROME ===== */
+  .deck-progress { position: fixed; top: 0; left: 0; height: 2px; background: var(--accent); z-index: 100; transition: width .3s; pointer-events: none; }
+  .deck-dots {
+    position: fixed; right: clamp(12px, 2vw, 24px); top: 50%; transform: translateY(-50%); z-index: 100;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 4px; padding: 6px; width: 32px;
+    max-height: min(70dvh, 560px); overflow-y: auto; border-radius: 10px;
+    background: color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(6px); transition: width .2s;
+  }
+  .deck-dots:hover, .deck-dots:focus-within { align-items: stretch; width: min(260px, calc(100vw - 32px)); border: 1px solid var(--border); }
+  .deck-dot {
+    display: grid; grid-template-columns: 8px minmax(0,1fr); align-items: center; gap: 0; width: 20px; min-height: 24px;
+    padding: 6px; border: 0; border-radius: 4px; background: transparent; color: var(--text-dim);
+    font: 500 12px/1.2 var(--font-mono); text-align: left; cursor: pointer;
+  }
+  .deck-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .55; justify-self: center; }
+  .deck-dot-label { max-width: 0; overflow: hidden; opacity: 0; white-space: nowrap; text-overflow: ellipsis; transition: max-width .2s, opacity .2s; }
+  .deck-dots:hover .deck-dot, .deck-dots:focus-within .deck-dot { gap: 10px; width: 100%; }
+  .deck-dots:hover .deck-dot-label, .deck-dots:focus-within .deck-dot-label { max-width: 200px; opacity: 1; }
+  .deck-dot:hover { color: var(--text); }
+  .deck-dot[aria-current="true"] { color: var(--accent); }
+  .deck-dot[aria-current="true"]::before { opacity: 1; transform: scale(1.4); }
+  .deck-dot:focus-visible, .deck-panel__button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .deck-counter, .deck-hints { position: fixed; bottom: clamp(12px, 2vh, 24px); z-index: 100; font: 500 12px var(--font-mono); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .deck-counter { right: clamp(16px, 2vw, 28px); }
+  .deck-hints { left: 50%; transform: translateX(-50%); transition: opacity .5s; white-space: nowrap; }
+  .deck-hints.faded { opacity: 0; pointer-events: none; }
+  .deck-overlay { position: fixed; inset: 0; z-index: 200; display: none; place-items: center; padding: 24px; background: rgba(0,0,0,.45); backdrop-filter: blur(4px); }
+  .deck-overlay.open { display: grid; }
+  .deck-panel { width: min(560px, 86vw); max-height: 80dvh; overflow: auto; padding: 16px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); font-family: var(--font-mono); box-shadow: 0 24px 64px rgba(0,0,0,.25); }
+  .deck-panel:focus { outline: none; }
+  .deck-panel__header { margin: 2px 10px 10px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-dim); }
+  .deck-panel__button { display: flex; gap: 12px; width: 100%; padding: 8px 10px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: 14px/1.3 var(--font-body); text-align: left; cursor: pointer; }
+  .deck-panel__button:hover, .deck-panel__button[aria-current="true"] { background: var(--accent-dim); color: var(--text); }
+  .deck-panel__number { min-width: 22px; font: 500 12px/1.6 var(--font-mono); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .deck-help-row { display: flex; justify-content: space-between; gap: 24px; padding: 7px 10px; font-size: 13px; }
+  .deck-help-row kbd { padding: 2px 8px; border: 1px solid var(--border-bright); border-radius: 4px; font: inherit; }
+
+  /* ===== SKIN ===== */
+  .slide__hero { font: 400 clamp(52px, 9.5vw, 132px)/.94 var(--font-display); letter-spacing: -.03em; text-wrap: balance; max-width: 13ch; }
+  .slide__heading { font: 400 clamp(30px, 4.2vw, 54px)/1.06 var(--font-display); letter-spacing: -.015em; text-wrap: balance; max-width: 30ch; }
+  .slide__body { font-size: clamp(18px, 1.7vw, 22px); line-height: 1.45; color: var(--text-dim); max-width: 52ch; text-wrap: pretty; }
+  .slide__body b { color: var(--text); font-weight: 600; }
+  .slide__label { font: 600 clamp(12px, 1.1vw, 14px) var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+  .slide__meta { display: flex; flex-wrap: wrap; gap: 8px 28px; padding-top: 16px; border-top: 1px solid var(--border); font: 500 clamp(12px, 1.1vw, 14px) var(--font-mono); color: var(--text-dim); }
+  .slide--title { justify-content: flex-end; }
+  .slide--title::before {
+    content: ''; position: absolute; inset: 0; z-index: -1; opacity: .5;
+    background-image: linear-gradient(var(--border) 1px, transparent 1px), linear-gradient(90deg, var(--border) 1px, transparent 1px);
+    background-size: 24px 24px; mask-image: linear-gradient(180deg, #000 0%, transparent 70%);
+  }
+  .slide__number { position: absolute; right: clamp(32px, 8vw, 128px); top: 8vh; font: clamp(110px, 22vw, 280px)/.8 var(--font-display); color: var(--accent); }
+  .slide--divider .slide__heading { font-size: clamp(36px, 5.4vw, 72px); max-width: 18ch; }
+  .slide--right { align-items: flex-end; text-align: right; }
+  .slide--right .slide__body { text-align: right; }
+
+  .slide__kpis { display: grid; grid-template-columns: 1.6fr 1fr 1fr; gap: 1px; background: var(--border); border-block: 1px solid var(--border); }
+  .slide__kpis--4 { grid-template-columns: repeat(4, 1fr); }
+  .kpi { background: var(--bg); padding: clamp(14px, 2.6vh, 28px) clamp(12px, 2vw, 24px) clamp(14px, 2.6vh, 28px) 0; min-width: 0; }
+  .kpi + .kpi { padding-left: clamp(12px, 2vw, 24px); }
+  .slide__kpi-val { font: 400 clamp(40px, 5.2vw, 72px)/1 var(--font-display); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .kpi:first-child .slide__kpi-val { font-size: clamp(60px, 9vw, 128px); color: var(--accent); letter-spacing: -.03em; }
+  .slide__kpi-val small { font: 500 .3em var(--font-mono); color: var(--text-dim); letter-spacing: 0; }
+  .slide__kpi-label { margin-top: 10px; font: 500 clamp(12px, 1.1vw, 14px)/1.45 var(--font-mono); color: var(--text-dim); }
+  .slide__kpi-label b { color: var(--ok); font-weight: 600; }
+  .slide__kpi-label i { color: var(--risk); font-style: normal; font-weight: 600; }
+
+  figure { margin: 0; min-width: 0; }
+  figcaption { margin-top: 10px; font-size: clamp(15px, 1.3vw, 18px); line-height: 1.4; color: var(--text-dim); max-width: 70ch; }
+  figcaption b { color: var(--text); font-weight: 600; }
+  .fig-scroll { overflow-x: auto; }
+  .fig-scroll svg { display: block; width: 100%; height: auto; max-height: 56dvh; }
+  svg text { font-family: var(--font-body); fill: var(--text); }
+  svg .mono { font-family: var(--font-mono); }
+  svg .dim { fill: var(--text-dim); }
+  svg .acc { fill: var(--accent); }
+  svg .risk { fill: var(--risk); }
+  svg .node { fill: var(--surface); stroke: var(--border-bright); stroke-width: 1.75; }
+  svg .node--key { fill: var(--accent-dim); stroke: var(--accent); stroke-width: 2.5; }
+  svg .node--risk { fill: var(--surface); stroke: var(--risk); stroke-width: 2; stroke-dasharray: 7 5; }
+  svg .edge { fill: none; stroke: var(--border-bright); stroke-width: 2.5; }
+  svg .edge--hot { stroke: var(--accent); stroke-width: 3.5; }
+  svg .edge--dash { stroke-dasharray: 8 6; }
+  svg .grid { stroke: var(--border); stroke-width: 1; }
+  svg .line { fill: none; stroke-width: 3; stroke-linejoin: round; }
+  svg .halo { paint-order: stroke; stroke: var(--bg); stroke-width: 6px; stroke-linejoin: round; }
+
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(24px, 4vw, 64px); align-items: start; }
+  .split--wide { grid-template-columns: 1.35fr 1fr; }
+  .split > * { min-width: 0; }
+
+  .bars { display: grid; gap: clamp(6px, 1.1vh, 12px); }
+  .bar { display: grid; grid-template-columns: minmax(90px, 11ch) 1fr 7.5ch; align-items: center; gap: 14px; font-size: clamp(15px, 1.35vw, 18px); }
+  .bar__label { font-family: var(--font-mono); font-size: .9em; color: var(--text-dim); }
+  .bar__track { position: relative; height: clamp(16px, 2.6vh, 26px); }
+  .bar__fill { position: absolute; inset: 0 auto 0 0; background: var(--muted-bar); border-radius: 2px; }
+  .bar--key .bar__fill { background: var(--accent); }
+  .bar--risk .bar__fill { background: repeating-linear-gradient(135deg, var(--risk) 0 6px, transparent 6px 10px); border: 1.5px solid var(--risk); }
+  .bar__val { font-variant-numeric: tabular-nums; text-align: right; font-weight: 600; }
+  .bar__target { position: absolute; top: -6px; bottom: -6px; width: 0; border-left: 2px dashed var(--text); }
+  .bar__sd { position: absolute; top: 50%; height: 2px; background: var(--text); }
+  .scale-note { font: 500 13px var(--font-mono); color: var(--text-dim); }
+
+  .cells { display: grid; gap: 1px; background: var(--border); border: 1px solid var(--border); }
+  .cells--3 { grid-template-columns: repeat(3, 1fr); }
+  .cells--4 { grid-template-columns: repeat(4, 1fr); }
+  .cells--5 { grid-template-columns: repeat(5, 1fr); }
+  .cell { background: var(--bg); padding: clamp(12px, 2vh, 20px) clamp(12px, 1.4vw, 20px); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .cell h3 { font: 600 clamp(16px, 1.45vw, 20px)/1.25 var(--font-body); }
+  .cell p { font-size: clamp(14px, 1.2vw, 16.5px); line-height: 1.42; color: var(--text-dim); }
+  .cell .tag { font: 600 12px var(--font-mono); letter-spacing: .06em; color: var(--accent); }
+
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 4px; font: 600 12px/1.6 var(--font-mono); letter-spacing: .04em; white-space: nowrap; border: 1.5px solid currentColor; }
+  .chip--ok { color: var(--ok); }
+  .chip--ok::before { content: '✓'; }
+  .chip--fail { color: var(--risk); border-style: dashed; }
+  .chip--fail::before { content: '✗'; }
+  .chip--warn { color: var(--warn); border-style: dotted; }
+  .chip--warn::before { content: '◐'; }
+  .chip--info { color: var(--text-dim); }
+  .chip--info::before { content: '…'; }
+
+  .t { width: 100%; border-collapse: collapse; font-size: clamp(14px, 1.25vw, 17px); }
+  .t th { text-align: left; font: 600 12px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--text-dim); padding: 0 12px 8px 0; border-bottom: 1px solid var(--border-bright); }
+  .t td { padding: clamp(6px, 1.1vh, 11px) 12px clamp(6px, 1.1vh, 11px) 0; border-bottom: 1px solid var(--border); vertical-align: top; line-height: 1.35; }
+  .t td.n, .t th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .t td code, .slide code { font: 500 .88em var(--font-mono); overflow-wrap: anywhere; }
+  .t tr.key td { background: var(--accent-dim); }
+  .t td:first-child { font-family: var(--font-mono); font-weight: 600; }
+
+  .code { background: var(--surface); border-radius: 6px; padding: clamp(14px, 2vh, 22px) 20px; overflow-x: auto; font: 500 clamp(14px, 1.3vw, 17px)/1.6 var(--font-mono); white-space: pre; }
+  .code .k { color: var(--accent); font-weight: 600; }
+  .code .c { color: var(--text-dim); }
+
+  .callout { background: var(--surface); border-radius: 6px; padding: clamp(14px, 2vh, 20px); display: flex; flex-direction: column; gap: 8px; }
+  .callout p { font-size: clamp(15px, 1.3vw, 17.5px); line-height: 1.45; color: var(--text-dim); }
+  .callout p b { color: var(--text); }
+
+  .steps { counter-reset: s; list-style: none; display: grid; gap: clamp(8px, 1.6vh, 16px); }
+  .steps li { counter-increment: s; display: grid; grid-template-columns: 34px 1fr; gap: 12px; font-size: clamp(16px, 1.5vw, 20px); line-height: 1.4; }
+  .steps li::before { content: counter(s); font: 600 14px/28px var(--font-mono); width: 28px; height: 28px; text-align: center; border: 1.5px solid var(--accent); border-radius: 50%; color: var(--accent); }
+  .steps li span { color: var(--text-dim); }
+
+  .formula { font: 500 clamp(16px, 1.5vw, 20px)/1.6 var(--font-mono); padding: 12px 0; border-block: 1px solid var(--border); }
+
+  @media (max-height: 700px) { .slide { gap: 12px; } figcaption { margin-top: 6px; } }
+  @media (max-height: 600px) { .slide { padding: 22px clamp(24px, 6vw, 64px); } .slide__number, .slide--title::before { display: none; } }
+  @media (max-height: 500px) { .deck-dots { display: none; } }
+  @media (max-width: 768px) {
+    .slide__kpis, .slide__kpis--4, .split, .split--wide, .cells--3, .cells--4, .cells--5 { grid-template-columns: 1fr; }
+    .kpi + .kpi { padding-left: 0; }
+    .fig-scroll svg { min-width: 720px; }
+  }
+</style>
+</head>
+<body>
+<div class="deck">
+
+  <!-- 1 Title -->
+  <section class="slide slide--title">
+    <p class="slide__label reveal">Thesis project · intrusion detection</p>
+    <h1 class="slide__hero reveal">Only trusted labels reach the optimiser</h1>
+    <p class="slide__body reveal">UEFT-IDS adds a trust gate, calibration, drift tracking and a bounded buffer around the AOC-IDS online learner (INFOCOM 2024). The backbone and loss stay unchanged.</p>
+    <p class="slide__meta reveal"><span>NSL-KDD · UNSW-NB15</span><span>Phases 0–7 built · 41 tests pass</span><span>Dev runs done · full Kaggle runs pending</span></p>
+  </section>
+
+  <!-- 2 Answer -->
+  <section class="slide">
+    <p class="slide__label reveal">The answer so far</p>
+    <h2 class="slide__heading reveal">The gate cleans the labels and the confidence; it does not yet lower false positives</h2>
+    <div class="slide__kpis slide__kpis--4 reveal">
+      <div class="kpi"><div class="slide__kpi-val">99.3<small>%</small></div><div class="slide__kpi-label">Accept-tier label precision<br><b>from ≈ 80 % (A0)</b>, flat over rounds</div></div>
+      <div class="kpi"><div class="slide__kpi-val">8.8</div><div class="slide__kpi-label">test ECE ×100 (A3)<br><b>from 61.4 (A0)</b></div></div>
+      <div class="kpi"><div class="slide__kpi-val">90.5</div><div class="slide__kpi-label">test F1 % (A3)<br><b>A0: 89.7</b> · paper 90.81</div></div>
+      <div class="kpi"><div class="slide__kpi-val">21.7<small>%</small></div><div class="slide__kpi-label">test FPR (A3)<br><i>A0: 16.5 · target ≤ 15</i></div></div>
+    </div>
+    <p class="slide__body reveal">Dev proxy: NSL-KDD, 3 seeds (5009–5011), first 20,000 stream rows. The 5-seed full-stream runs on Kaggle decide the final verdicts.</p>
+  </section>
+
+  <!-- 3 Divider -->
+  <section class="slide slide--divider">
+    <span class="slide__number" aria-hidden="true">01</span>
+    <p class="slide__label reveal">The baseline</p>
+    <h2 class="slide__heading reveal">AOC-IDS trains on every guess it makes</h2>
+    <p class="slide__body reveal">An online loop: label 20 % of the data once, then pseudo-label each new stream batch and fine-tune on all of it.</p>
+  </section>
+
+  <!-- 4 AOC-IDS loop -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Each round, every prediction becomes a training label</h2>
+    <figure class="reveal">
+      <div class="fig-scroll">
+        <svg viewBox="0 0 1200 380" role="img" aria-label="AOC-IDS online loop with five weak points marked">
+          <defs>
+            <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--border-bright)"/></marker>
+          </defs>
+          <rect class="node" x="20" y="40" width="190" height="90" rx="6"/>
+          <text x="40" y="78" font-size="22" font-weight="600">X₀ · 20 %</text>
+          <text x="40" y="108" font-size="18" class="dim">labelled, train once</text>
+          <rect class="node" x="20" y="230" width="190" height="90" rx="6"/>
+          <text x="40" y="268" font-size="22" font-weight="600">Stream batch</text>
+          <text x="40" y="298" font-size="18" class="dim">80 %, unlabelled</text>
+
+          <rect class="node" x="270" y="40" width="220" height="280" rx="6"/>
+          <text x="290" y="80" font-size="22" font-weight="600">Encoder +</text>
+          <text x="290" y="108" font-size="22" font-weight="600">decoder</text>
+          <text x="290" y="140" font-size="18" class="dim">CRC loss, τ 0.02</text>
+          <text x="290" y="166" font-size="18" class="dim">121→64→32 (NSL)</text>
+
+          <rect class="node--risk" x="560" y="40" width="270" height="90" rx="6"/>
+          <text x="580" y="78" font-size="22" font-weight="600">① One normal anchor</text>
+          <text x="580" y="108" font-size="18" class="dim">cosine to mean of X₀ normals</text>
+
+          <rect class="node--risk" x="890" y="40" width="290" height="90" rx="6"/>
+          <text x="910" y="78" font-size="22" font-weight="600">② Two Gaussians</text>
+          <text x="910" y="108" font-size="18" class="dim">0.5 / 0.5, pdf_a &gt; pdf_n</text>
+
+          <rect class="node--risk" x="890" y="230" width="290" height="90" rx="6"/>
+          <text x="910" y="268" font-size="22" font-weight="600">③ RandomFlip</text>
+          <text x="910" y="298" font-size="18" class="dim">20 % NSL · 5 % UNSW</text>
+
+          <rect class="node--risk" x="560" y="230" width="270" height="90" rx="6"/>
+          <text x="580" y="268" font-size="22" font-weight="600">⑤ Pool grows</text>
+          <text x="580" y="298" font-size="18" class="dim">X₀ + every batch</text>
+
+          <path class="edge" d="M210 85 H262" marker-end="url(#ah)"/>
+          <path class="edge" d="M210 275 H262" marker-end="url(#ah)"/>
+          <path class="edge" d="M490 85 H552" marker-end="url(#ah)"/>
+          <path class="edge" d="M830 85 H882" marker-end="url(#ah)"/>
+          <path class="edge edge--hot" d="M1035 130 V222" marker-end="url(#ah)"/>
+          <text x="1048" y="185" font-size="18" class="acc halo">all predictions</text>
+          <path class="edge edge--hot" d="M890 275 H838" marker-end="url(#ah)"/>
+          <path class="edge edge--hot" d="M560 275 H498" marker-end="url(#ah)"/>
+          <text x="500" y="350" font-size="18" class="acc">fine-tune 4 epochs</text>
+          <text x="580" y="200" font-size="18" class="risk">④ anchor data fixed to X₀</text>
+        </svg>
+      </div>
+      <figcaption>The loop has <b>five weak points</b> (dashed red): ① one anchor for multimodal traffic, ② a raw density difference as “confidence”, ③ deliberate label flips, ④ anchor data never updates, ⑤ the training pool grows every round.</figcaption>
+    </figure>
+  </section>
+
+  <!-- 5 Multimodal normals -->
+  <section class="slide">
+    <div class="split split--wide">
+      <figure class="reveal">
+        <p class="slide__label" style="margin-bottom:14px">NSL-KDD train normals by service</p>
+        <div class="bars">
+          <div class="bar bar--key"><span class="bar__label">http</span><span class="bar__track"><span class="bar__fill" style="width:57%"></span></span><span class="bar__val">57 %</span></div>
+          <div class="bar"><span class="bar__label">domain_u</span><span class="bar__track"><span class="bar__fill" style="width:13%"></span></span><span class="bar__val">13 %</span></div>
+          <div class="bar"><span class="bar__label">smtp</span><span class="bar__track"><span class="bar__fill" style="width:10%"></span></span><span class="bar__val">10 %</span></div>
+          <div class="bar"><span class="bar__label">ftp_data</span><span class="bar__track"><span class="bar__fill" style="width:7%"></span></span><span class="bar__val">7 %</span></div>
+          <div class="bar"><span class="bar__label">all others</span><span class="bar__track"><span class="bar__fill" style="width:13%"></span></span><span class="bar__val">13 %</span></div>
+        </div>
+        <figcaption>One mean vector sits near http. Legitimate DNS, mail and FTP normals sit far from it and look like attacks.</figcaption>
+      </figure>
+      <div class="reveal">
+        <h2 class="slide__heading" style="font-size:clamp(28px,3.4vw,44px)">Normal traffic has several modes, but the baseline keeps one anchor</h2>
+        <p class="slide__body" style="margin-top:18px">This is the motivation for <b>C1</b>: one prototype per behaviour mode. The encoder does see the modes: on X₀ normals the k-means modes match services with <b>NMI 0.75</b>.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6 Ground truth facts -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">The code, not the paper, sets the ground rules</h2>
+    <div class="cells cells--3 reveal">
+      <div class="cell"><span class="tag">G1 · SPLIT</span><h3>The stream has hidden labels</h3><p>80 % of the training file is the stream. Its labels never train the model, so they measure pseudo-label precision and tune settings. The test set is used once, at the end.</p></div>
+      <div class="cell"><span class="tag">G2 · ANCHOR</span><h3>Anchor data is frozen, not the vector</h3><p>The mean-normal anchor is recomputed every round with the current model, always from X₀ normals only.</p></div>
+      <div class="cell"><span class="tag">G3–G4 · HEAD</span><h3>Nelder–Mead, not EM</h3><p>Fixed 0.5/0.5 weights. Decision pdf_a &gt; pdf_n. Branch vote by the larger raw density gap.</p></div>
+      <div class="cell"><span class="tag">G5 · FLIP</span><h3>Flips hit training labels only</h3><p>The Gaussians start from the unflipped predictions. Gated arms set flip to 0.</p></div>
+      <div class="cell"><span class="tag">G7 · SCALER</span><h3>A scaler per file</h3><p>Train and test are min-max scaled separately. Kept, so results compare with the paper.</p></div>
+      <div class="cell"><span class="tag">G11 · ORDER</span><h3>A random stream has no drift</h3><p>Drift claims need built shift streams: a held-out benign service (S1) and a held-out attack family (S2).</p></div>
+    </div>
+  </section>
+
+  <!-- 7 Divider -->
+  <section class="slide slide--divider slide--right">
+    <span class="slide__number" aria-hidden="true" style="left:clamp(32px,8vw,128px);right:auto">02</span>
+    <p class="slide__label reveal">The method</p>
+    <h2 class="slide__heading reveal">Seven changes around a fixed backbone</h2>
+    <p class="slide__body reveal">Each change sits behind one flag that defaults to the original behaviour, so every arm is a clean ablation.</p>
+  </section>
+
+  <!-- 8 UEFT pipeline -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">A batch is scored, explained by evidence, then routed to one of three tiers</h2>
+    <figure class="reveal">
+      <div class="fig-scroll">
+        <svg viewBox="0 0 1200 440" role="img" aria-label="UEFT-IDS pipeline: batch to branches, posterior head, evidence and calibration, triage into accept, quarantine and review">
+          <defs>
+            <marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--border-bright)"/></marker>
+            <marker id="ah2h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--accent)"/></marker>
+          </defs>
+          <rect class="node" x="10" y="30" width="170" height="90" rx="6"/>
+          <text x="28" y="68" font-size="22" font-weight="600">Batch B_t</text>
+          <text x="28" y="98" font-size="18" class="dim">2,000 rows (NSL)</text>
+          <rect class="node" x="220" y="30" width="200" height="90" rx="6"/>
+          <text x="238" y="68" font-size="22" font-weight="600">Enc / dec</text>
+          <text x="238" y="98" font-size="18" class="dim">unchanged backbone</text>
+          <rect class="node" x="460" y="30" width="200" height="90" rx="6"/>
+          <text x="478" y="68" font-size="22" font-weight="600">C1 head</text>
+          <text x="478" y="98" font-size="18" class="dim">EM, free π → z(x)</text>
+          <rect class="node" x="700" y="30" width="220" height="90" rx="6"/>
+          <text x="718" y="68" font-size="22" font-weight="600">C2 + C3</text>
+          <text x="718" y="98" font-size="18" class="dim">evidence, p_cal</text>
+          <rect class="node--key" x="960" y="30" width="220" height="210" rx="6"/>
+          <text x="980" y="70" font-size="22" font-weight="600">C4 triage</text>
+          <text x="980" y="102" font-size="18" class="dim">fuzzy rules</text>
+          <text x="980" y="128" font-size="18" class="dim">min / max / 1−x</text>
+          <text x="980" y="154" font-size="18" class="dim">default-deny</text>
+          <rect class="node" x="700" y="170" width="220" height="70" rx="6"/>
+          <text x="718" y="203" font-size="22" font-weight="600">C5 drift</text>
+          <text x="718" y="228" font-size="18" class="dim">PSI → D_t</text>
+
+          <rect class="node--key" x="460" y="330" width="200" height="90" rx="6"/>
+          <text x="478" y="368" font-size="22" font-weight="600">Accept</text>
+          <text x="478" y="398" font-size="18" class="dim">≈ 76 % of rows</text>
+          <rect class="node" x="700" y="330" width="220" height="90" rx="6"/>
+          <text x="718" y="368" font-size="22" font-weight="600">Quarantine</text>
+          <text x="718" y="398" font-size="18" class="dim">re-score, drop after 2</text>
+          <rect class="node--risk" x="960" y="330" width="220" height="90" rx="6"/>
+          <text x="978" y="368" font-size="22" font-weight="600">Review</text>
+          <text x="978" y="398" font-size="18" class="dim">ranked by risk · C7</text>
+          <rect class="node" x="220" y="330" width="200" height="90" rx="6"/>
+          <text x="238" y="368" font-size="22" font-weight="600">C6 buffer</text>
+          <text x="238" y="398" font-size="18" class="dim">X₀ + reservoir</text>
+
+          <path class="edge" d="M180 75 H212" marker-end="url(#ah2)"/>
+          <path class="edge" d="M420 75 H452" marker-end="url(#ah2)"/>
+          <path class="edge" d="M660 75 H692" marker-end="url(#ah2)"/>
+          <path class="edge" d="M920 75 H952" marker-end="url(#ah2)"/>
+          <path class="edge" d="M920 205 H952" marker-end="url(#ah2)"/>
+          <text x="926" y="232" font-size="16" class="dim">D_t</text>
+          <path class="edge" d="M1120 240 V322" marker-end="url(#ah2)"/>
+          <path class="edge" d="M1040 240 V290 H810 V322" marker-end="url(#ah2)"/>
+          <path class="edge edge--hot" d="M990 240 V270 H560 V322" marker-end="url(#ah2h)"/>
+          <text x="600" y="262" font-size="18" class="acc halo">x, ŷ</text>
+          <path class="edge edge--hot" d="M460 375 H428" marker-end="url(#ah2h)"/>
+          <path class="edge edge--hot" d="M320 330 V128" marker-end="url(#ah2h)"/>
+          <text x="332" y="240" font-size="18" class="acc halo">fine-tune</text>
+          <text x="1132" y="290" font-size="16" class="dim halo">never trained</text>
+        </svg>
+      </div>
+      <figcaption>Only the <b>Accept</b> path (accent) reaches the optimiser. Quarantine waits one round for a better model. Review goes to an analyst queue and is never trained on.</figcaption>
+    </figure>
+  </section>
+
+  <!-- 9 C1 -->
+  <section class="slide">
+    <p class="slide__label reveal">C1 · decision head</p>
+    <h2 class="slide__heading reveal">K prototypes per branch and a posterior decision replace one anchor and a density compare</h2>
+    <div class="split reveal">
+      <ol class="steps">
+        <li><div>Spherical k-means on the anchor pool. <span>n_init 5, seed fixed.</span></div></li>
+        <li><div>Choose K once by cosine silhouette. <span>K ∈ {1, 2, 4, 6, 8, 12, 16}; K &gt; 1 only if silhouette &gt; 0.10.</span></div></li>
+        <li><div>Score s_b(x) = max_k cos(v_b(x), μ_k). <span>Centroids warm-start, EMA α 0.3.</span></div></li>
+        <li><div>EM fits two Gaussians with a free weight π. <span>≤ 200 iterations, σ floor 1e-4, log space.</span></div></li>
+      </ol>
+      <div class="callout">
+        <span class="chip chip--warn">Fallback applied</span>
+        <p class="formula">z(x) = ½(logit_en + logit_de)<br>predict attack ⇔ z &gt; 0</p>
+        <p>K = auto raised test FPR (23.1 % vs A0 16.5 %). The spec fallback keeps the posterior head with <b>K = 1</b>. Ranking still improves: AUROC 92.4 → 94.1, FPR@95TPR 39 → 19.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 10 C2 -->
+  <section class="slide">
+    <p class="slide__label reveal">C2 · evidence vector</p>
+    <h2 class="slide__heading reveal">Three signals say how much to trust a prediction</h2>
+    <div class="cells cells--3 reveal">
+      <div class="cell"><span class="tag">s_G</span><h3>Strength</h3><p class="formula" style="border:0;padding:0">z(x)</p><p>The fused log-likelihood ratio, attack vs normal. C3 turns it into a probability.</p></div>
+      <div class="cell"><span class="tag">Δ_ED</span><h3>Branch disagreement</h3><p class="formula" style="border:0;padding:0">|σ(logit_en) − σ(logit_de)|</p><p>Plus a flag when the two branches predict different classes. Test error: <b>24–36 %</b> with conflict vs <b>7.5–8 %</b> without.</p></div>
+      <div class="cell"><span class="tag">d_M → n(x)</span><h3>Novelty</h3><p class="formula" style="border:0;padding:0">Mahalanobis to μ_k*</p><p>Per-prototype covariance with Ledoit–Wolf shrinkage, refit each round. Mapped to [0, 1] by the anchor-pool CDF.</p></div>
+    </div>
+    <p class="slide__body reveal">The baseline threw away branch disagreement and kept only |pdf_a − pdf_n|.</p>
+  </section>
+
+  <!-- 11 C3 -->
+  <section class="slide">
+    <p class="slide__label reveal">C3 · calibration</p>
+    <h2 class="slide__heading reveal">One temperature cannot fit both classes, so each side of z gets its own</h2>
+    <figure class="reveal">
+      <div class="split">
+        <div>
+          <p class="scale-note" style="margin-bottom:8px">SPEC: single T (stuck at bound 20) — stream error per conf decile, low → high</p>
+          <svg viewBox="0 0 500 200" role="img" aria-label="Single temperature error per confidence decile, not monotone" style="width:100%;height:auto;max-height:30dvh">
+            <line class="grid" x1="20" y1="170" x2="490" y2="170"/>
+            <g fill="var(--risk)" opacity=".85">
+              <rect x="25" y="138" width="38" height="32"/><rect x="72" y="166" width="38" height="4"/><rect x="119" y="166" width="38" height="4"/>
+              <rect x="166" y="141" width="38" height="29"/><rect x="213" y="38" width="38" height="132"/><rect x="260" y="104" width="38" height="66"/>
+              <rect x="307" y="164" width="38" height="6"/><rect x="354" y="170" width="38" height="0"/><rect x="401" y="168" width="38" height="2"/><rect x="448" y="166" width="38" height="4"/>
+            </g>
+            <text x="213" y="30" font-size="16" class="mono">0.88</text>
+            <text x="25" y="192" font-size="14" class="dim mono">low conf</text>
+            <text x="420" y="192" font-size="14" class="dim mono">high</text>
+          </svg>
+        </div>
+        <div>
+          <p class="scale-note" style="margin-bottom:8px">DEVIATION: classwise T_n, T_a — same seed, same rows</p>
+          <svg viewBox="0 0 500 200" role="img" aria-label="Classwise temperature error per decile, monotone" style="width:100%;height:auto;max-height:30dvh">
+            <line class="grid" x1="20" y1="170" x2="490" y2="170"/>
+            <g fill="var(--accent)">
+              <rect x="25" y="26" width="38" height="144"/><rect x="72" y="66" width="38" height="104"/><rect x="119" y="152" width="38" height="18"/>
+              <rect x="166" y="167" width="38" height="3"/><rect x="213" y="167" width="38" height="3"/><rect x="260" y="167" width="38" height="3"/>
+              <rect x="307" y="168" width="38" height="2"/><rect x="354" y="168" width="38" height="2"/><rect x="401" y="170" width="38" height="0"/><rect x="448" y="170" width="38" height="0"/>
+            </g>
+            <text x="70" y="20" font-size="16" class="mono">0.96</text>
+            <text x="25" y="192" font-size="14" class="dim mono">low conf</text>
+            <text x="420" y="192" font-size="14" class="dim mono">high</text>
+          </svg>
+        </div>
+      </div>
+      <figcaption>Error must rise as confidence falls. With one T it does not (left). The normal Gaussian is very narrow (σ_n ≈ 0.003 vs σ_a ≈ 0.036), so z for predicted normals stays in [−4.3, 0] while attacks reach ≈ 3,100. <b>Classwise T</b> makes error monotone and test ECE 0.084 vs 0.614 (A0). Predictions do not change.</figcaption>
+    </figure>
+  </section>
+
+  <!-- 12 C4 rules -->
+  <section class="slide">
+    <p class="slide__label reveal">C4 · fuzzy triage</p>
+    <h2 class="slide__heading reveal">Three fuzzy rules route each sample; the strongest tier wins</h2>
+    <div class="split split--wide reveal">
+      <pre class="code"><span class="k">Accept</span>     = min(conf_hi, 1−drift_hi, 1−dis_hi,
+               1−agree_lo, ŷ=normal ? 1−nov_hi : 1)
+<span class="k">Quarantine</span> = max(min(conf_med, nov_hi),
+               min(conf_hi, nov_hi, ŷ=normal))
+<span class="k">Review</span>     = max(min(conf_hi, drift_hi),
+               min(conf_lo, max(nov_hi, dis_hi)),
+               min(conf_hi, agree_lo))
+<span class="c">tier = argmax · Accept needs ≥ τ_acc 0.5
+all &lt; 0.2 → Quarantine (default-deny)</span></pre>
+      <div class="callout">
+        <span class="chip chip--info">Design notes</span>
+        <p><b>conf_hi</b> = ramp(conf; 0.6, 0.9). <b>nov_hi</b> = ramp(n; 0.95, 0.99).</p>
+        <p>High novelty only penalises predicted <b>normals</b>: attacks are expected to be far from normal.</p>
+        <p>Risk R = 0.4(1−conf) + 0.2·drift + 0.2·nov + 0.2·dis ranks the Review queue. It does not route.</p>
+        <p>RandomFlip is forced to 0 when triage is on.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 13 C5 + C6 + C7 -->
+  <section class="slide">
+    <p class="slide__label reveal">C5 · C6 · C7</p>
+    <h2 class="slide__heading reveal">Drift tracking, a bounded buffer and explanations complete the loop</h2>
+    <div class="cells cells--3 reveal">
+      <div class="cell"><span class="tag">C5 · DRIFT + ANCHORS</span><h3>PSI on the encoder space</h3><p>10 quantile bins per latent dimension, ε 1e-4. A frozen reference (logged) and an EMA reference (β 0.2). D_t = rolling mean of 3 EMA PSI values feeds triage.</p><p>Accepted normals with conf ≥ 0.9 enter a FIFO anchor reservoir (cap ½|X₀ normals|).</p></div>
+      <div class="cell"><span class="tag">C6 · BUFFER</span><h3>Constant cost per round</h3><p>Pool = all of X₀ (true labels, never evicted) + a class-stratified reservoir of accepted samples.</p><p>Spec cap 3·|X₀| never binds on NSL; A5 uses <b>0.2·|X₀|</b> (cap 5,039).</p></div>
+      <div class="cell"><span class="tag">C7 · XAI (STRETCH)</span><h3>Do two explainers agree?</h3><p>Integrated Gradients (32 steps) on z(x) vs TreeSHAP on a LightGBM surrogate (R² ≥ 0.8).</p><p>A_XAI = 1 − L1 distance of the normalised attributions. Run on Review + 5 % of each batch.</p></div>
+    </div>
+  </section>
+
+  <!-- 14 Arms -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Seven arms isolate each change</h2>
+    <div class="reveal">
+      <table class="t">
+        <thead><tr><th>Arm</th><th>What it adds</th><th>Key flags</th><th>Question it answers</th></tr></thead>
+        <tbody>
+          <tr><td>A0</td><td>AOC-IDS reproduced</td><td><code>legacy, flip on</code></td><td>Do we match the paper?</td></tr>
+          <tr><td>A1</td><td>Posterior head</td><td><code>posterior, K=1, flip on</code></td><td>Does the decision head help alone?</td></tr>
+          <tr><td>A2</td><td>Gate, single centroid</td><td><code>+ evidence, calib, triage, flip 0</code></td><td>Same flags as A3 after the K=1 fallback</td></tr>
+          <tr class="key"><td>A3</td><td><b>Core method</b> = A1 + gate</td><td><code>+ classwise T</code></td><td>Do clean labels lower FPR?</td></tr>
+          <tr><td>A4</td><td>+ drift + anchor tracking</td><td><code>+ drift, anchor_track</code></td><td>Does it follow benign drift?</td></tr>
+          <tr class="key"><td>A5</td><td><b>Full UEFT-IDS</b></td><td><code>+ buffer reservoir 0.2</code></td><td>Is cost flat without loss?</td></tr>
+          <tr><td>A6</td><td>+ XAI agreement in the gate</td><td><code>+ xai gate</code></td><td>Do explanations clean further?</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 15 Divider -->
+  <section class="slide slide--divider">
+    <span class="slide__number" aria-hidden="true">03</span>
+    <p class="slide__label reveal">Engineering and protocol</p>
+    <h2 class="slide__heading reveal">Baseline first, bit-exact, then one phase at a time</h2>
+    <p class="slide__body reveal">Eight phases, each with a Done-when gate. A failed gate is recorded as a result, not hidden.</p>
+  </section>
+
+  <!-- 16 Protocol -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">The refactor gives identical predictions to the original script</h2>
+    <div class="split reveal">
+      <ol class="steps">
+        <li><div><b>Regression test.</b> <span>Original <code>online_training.py</code> (never edited) vs <code>run.py --preset A0</code>, seed 5009, 6,000 stream rows: identical predictions in every round and on test.</span></div></li>
+        <li><div><b>Shared initial model.</b> <span>The post-initial-training checkpoint is cached per (dataset, seed), with RNG state, and reused by every arm.</span></div></li>
+        <li><div><b>No test-set tuning.</b> <span>The §7.3 grid tunes on stream labels, tuning seeds 101/102, NSL only.</span></div></li>
+        <li><div><b>Per-round JSON.</b> <span>Pseudo-label precision, tier fractions, T, K, D_t, seconds, pool size.</span></div></li>
+      </ol>
+      <div class="slide__kpis" style="grid-template-columns:1fr 1fr">
+        <div class="kpi"><div class="slide__kpi-val">41</div><div class="slide__kpi-label">pytest tests pass<br>(1 GPU-only skip)</div></div>
+        <div class="kpi"><div class="slide__kpi-val">0</div><div class="slide__kpi-label">edits to the original<br>script or utils.py</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 17 Phase timeline -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Four phases pass, three fail one criterion each, one waits for Kaggle</h2>
+    <div class="cells cells--4 reveal">
+      <div class="cell"><span class="tag">PHASE 0</span><h3>Refactor + reproduce</h3><span><span class="chip chip--info">Kaggle</span></span><p>Bit-exact. UNSW chose 800 epochs.</p></div>
+      <div class="cell"><span class="tag">PHASE 1 · C1</span><h3>Prototypes + posterior</h3><span><span class="chip chip--warn">Fallback K=1</span></span><p>FPR rose; ranking improved.</p></div>
+      <div class="cell"><span class="tag">PHASE 2 · C2 C3</span><h3>Evidence + calibration</h3><span><span class="chip chip--ok">Pass</span></span><p>With classwise T. ECE 61 → 8.</p></div>
+      <div class="cell"><span class="tag">PHASE 3 · C4</span><h3>Triage gate</h3><span><span class="chip chip--fail">FPR fails</span></span><p>Precision, F1, accept rate pass.</p></div>
+      <div class="cell"><span class="tag">PHASE 4 · C5</span><h3>Drift + anchors</h3><span><span class="chip chip--fail">Mode FPR fails</span></span><p>D_t rise-and-fall passes.</p></div>
+      <div class="cell"><span class="tag">PHASE 5 · C6</span><h3>Bounded buffer</h3><span><span class="chip chip--ok">Pass</span></span><p>Cap 0.2·|X₀|. Cost ratio 1.13.</p></div>
+      <div class="cell"><span class="tag">PHASE 6 · C7</span><h3>XAI agreement</h3><span><span class="chip chip--ok">Done</span></span><p>No gain as a gate; kept for analysts.</p></div>
+      <div class="cell"><span class="tag">PHASE 7</span><h3>Final runs</h3><span><span class="chip chip--info">Kaggle</span></span><p>Pipeline, tables and plots ready.</p></div>
+    </div>
+  </section>
+
+  <!-- 18 Divider -->
+  <section class="slide slide--divider slide--right">
+    <span class="slide__number" aria-hidden="true" style="left:clamp(32px,8vw,128px);right:auto">04</span>
+    <p class="slide__label reveal">Results · dev proxy</p>
+    <h2 class="slide__heading reveal">Cleaner labels, better calibration, higher FPR</h2>
+    <p class="slide__body reveal">NSL-KDD, seeds 5009–5011, 20,000 stream rows (10 rounds). Mean ± SD. These are not the final numbers.</p>
+  </section>
+
+  <!-- 19 Headline: precision -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Labels that reach the optimiser are 99 % right and stay there</h2>
+    <figure class="reveal">
+      <div class="fig-scroll">
+        <svg viewBox="0 0 1000 300" role="img" aria-label="Pseudo-label precision per round: A3 Accept tier near 99 percent, A0 near 80, A3 all predictions near 74">
+          <line class="grid" x1="70" y1="20" x2="900" y2="20"/><line class="grid" x1="70" y1="100" x2="900" y2="100"/><line class="grid" x1="70" y1="180" x2="900" y2="180"/><line class="grid" x1="70" y1="260" x2="900" y2="260"/>
+          <text x="58" y="26" font-size="15" class="dim mono" text-anchor="end">100</text>
+          <text x="58" y="106" font-size="15" class="dim mono" text-anchor="end">90</text>
+          <text x="58" y="186" font-size="15" class="dim mono" text-anchor="end">80</text>
+          <text x="58" y="266" font-size="15" class="dim mono" text-anchor="end">70 %</text>
+          <polyline class="line" stroke="var(--accent)" stroke-width="3.5" points="80,27.2 165,27.2 250,24 335,24 420,25.6 505,25.6 590,25.6 675,23.2 760,26.4 845,24.8"/>
+          <polyline class="line" stroke="var(--text-dim)" points="80,174.4 165,176 250,188.8 335,178.4 420,177.6 505,174.4 590,185.6 675,180 760,185.6 845,186.4"/>
+          <polyline class="line" stroke="var(--text-dim)" stroke-dasharray="8 6" points="80,209.6 165,209.6 250,227.2 335,225.6 420,222.4 505,217.6 590,227.2 675,224 760,229.6 845,232.8"/>
+          <text x="855" y="30" font-size="18" class="acc" font-weight="600">A3 Accept 99.4</text>
+          <text x="855" y="186" font-size="18" class="dim">A0 all 79.2</text>
+          <text x="855" y="238" font-size="18" class="dim">A3 all 73.4</text>
+          <text x="80" y="290" font-size="15" class="dim mono">round 1</text>
+          <text x="800" y="290" font-size="15" class="dim mono">round 10</text>
+        </svg>
+      </div>
+      <figcaption>Attack-class precision of pseudo-labels against stream ground truth. A0 trains on all predictions (79–81 %, before flipping). A3 trains only on its <b>Accept tier: 98.9–99.6 % in all 30 seed-rounds</b>, slope +0.02 pp per round. Accept rate 71–83 %.</figcaption>
+    </figure>
+  </section>
+
+  <!-- 20 Gate sorts error -->
+  <section class="slide">
+    <div class="split split--wide">
+      <figure class="reveal">
+        <p class="slide__label" style="margin-bottom:14px">Share of mislabelled samples per tier (A3, NSL)</p>
+        <div class="bars">
+          <div class="bar bar--risk"><span class="bar__label">Review</span><span class="bar__track"><span class="bar__fill" style="width:92%;opacity:.35"></span><span class="bar__fill" style="width:53%;background:var(--risk)"></span></span><span class="bar__val">53–92 %</span></div>
+          <div class="bar"><span class="bar__label">Quarantine</span><span class="bar__track"><span class="bar__fill" style="width:58%;opacity:.45"></span><span class="bar__fill" style="width:15%"></span></span><span class="bar__val">15–58 %</span></div>
+          <div class="bar bar--key"><span class="bar__label">Accept</span><span class="bar__track"><span class="bar__fill" style="width:1%;min-width:4px"></span></span><span class="bar__val">≈ 1 %</span></div>
+        </div>
+        <figcaption>Solid = lowest round, light = highest round. The rules put the errors where the optimiser cannot see them.</figcaption>
+      </figure>
+      <div class="reveal">
+        <h2 class="slide__heading" style="font-size:clamp(28px,3.4vw,44px)">The tiers sort errors as designed</h2>
+        <p class="slide__body" style="margin-top:18px">The lowest-confidence decile is <b>87–96 % wrong</b>, mostly real normals predicted as attacks. That is exactly what the gate keeps out of training.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 21 FPR by arm -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Every posterior-head arm has a higher test FPR than the baseline</h2>
+    <figure class="reveal">
+      <div class="bars" style="max-width:980px">
+        <div class="bar"><span class="bar__label">A0</span><span class="bar__track"><span class="bar__fill" style="width:55.1%"></span><span class="bar__sd" style="left:42.1%;width:26%"></span><span class="bar__target" style="left:50%"></span></span><span class="bar__val">16.5</span></div>
+        <div class="bar"><span class="bar__label">A1</span><span class="bar__track"><span class="bar__fill" style="width:67%"></span><span class="bar__sd" style="left:46%;width:42%"></span><span class="bar__target" style="left:50%"></span></span><span class="bar__val">20.1</span></div>
+        <div class="bar bar--key"><span class="bar__label">A3 core</span><span class="bar__track"><span class="bar__fill" style="width:72.2%"></span><span class="bar__sd" style="left:58.8%;width:26.6%"></span><span class="bar__target" style="left:50%"></span></span><span class="bar__val">21.7</span></div>
+        <div class="bar"><span class="bar__label">A4</span><span class="bar__track"><span class="bar__fill" style="width:72.8%"></span><span class="bar__sd" style="left:60.3%;width:25%"></span><span class="bar__target" style="left:50%"></span></span><span class="bar__val">21.8</span></div>
+        <div class="bar bar--key"><span class="bar__label">A5 full</span><span class="bar__track"><span class="bar__fill" style="width:73.9%"></span><span class="bar__sd" style="left:60%;width:27.8%"></span><span class="bar__target" style="left:50%"></span></span><span class="bar__val">22.2</span></div>
+        <div class="bar"><span class="bar__label">A6</span><span class="bar__track"><span class="bar__fill" style="width:73.4%"></span><span class="bar__sd" style="left:59%;width:28.8%"></span><span class="bar__target" style="left:50%"></span></span><span class="bar__val">22.0</span></div>
+      </div>
+      <figcaption>Test FPR %, scale 0–30, black whisker = ±1 SD, dashed line = <b>target ≤ 15 %</b>. F1 stays level or rises: A0 89.7, A3 90.5, A5 90.4. Recall rises from 91.6 to 96.1–96.3 %: the operating point moves toward “attack”.</figcaption>
+    </figure>
+  </section>
+
+  <!-- 22 Why FPR rose -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Two causes push FPR up: the head’s operating point and the gate’s selection bias</h2>
+    <div class="split reveal">
+      <div class="callout">
+        <span class="chip chip--fail">Cause 1 · operating point</span>
+        <p>EM learns <b>π_attack ≈ 0.59–0.68</b> on the training pool. The true attack share of NSL train is ≈ 0.47. So z &gt; 0 calls more traffic an attack.</p>
+        <p>Test: fix π = 0.5. Ungated A1 drops to 17.7 % FPR (near A0). Gated A3 only drops 21.7 → 20.8 %.</p>
+      </div>
+      <div class="callout">
+        <span class="chip chip--fail">Cause 2 · selection bias</span>
+        <p>The gate rejects the hard normals (normals predicted as attack). Only easy normals enter the pool.</p>
+        <p>Seed 5010: the normal Gaussian narrows <b>σ_n 0.0054 → 0.0009</b>, stream FPR climbs <b>0.24 → 0.39</b>, Accept drifts to 58 % attacks (true 47 %).</p>
+      </div>
+    </div>
+    <p class="slide__body reveal">Test FPR follows the decision head, not label noise: A1 (noisy labels) and A3 (clean labels) sit at the same level.</p>
+  </section>
+
+  <!-- 23 Calibration + family recall -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Calibration error falls sevenfold, and minority families are found more often</h2>
+    <div class="split reveal">
+      <figure>
+        <p class="slide__label" style="margin-bottom:14px">Test ECE ×100</p>
+        <div class="bars">
+          <div class="bar bar--risk"><span class="bar__label">A0 conf</span><span class="bar__track"><span class="bar__fill" style="width:87.7%"></span></span><span class="bar__val">61.4</span></div>
+          <div class="bar"><span class="bar__label">A1 single T</span><span class="bar__track"><span class="bar__fill" style="width:30%"></span></span><span class="bar__val">21.0</span></div>
+          <div class="bar bar--key"><span class="bar__label">A3</span><span class="bar__track"><span class="bar__fill" style="width:12.6%"></span></span><span class="bar__val">8.8</span></div>
+          <div class="bar bar--key"><span class="bar__label">A5</span><span class="bar__track"><span class="bar__fill" style="width:12.3%"></span></span><span class="bar__val">8.6</span></div>
+        </div>
+        <figcaption>Scale 0–70. A0’s “confidence” is a min-max-scaled density gap, not a probability.</figcaption>
+      </figure>
+      <figure>
+        <p class="slide__label" style="margin-bottom:14px">Test recall %, A0 → A3</p>
+        <table class="t">
+          <thead><tr><th>Family</th><th class="n">A0</th><th class="n">A3</th><th class="n">Δ</th></tr></thead>
+          <tbody>
+            <tr><td>DoS</td><td class="n">90.9</td><td class="n">93.5</td><td class="n">+2.6</td></tr>
+            <tr><td>Probe</td><td class="n">98.9</td><td class="n">100.0</td><td class="n">+1.1</td></tr>
+            <tr class="key"><td>R2L</td><td class="n">87.1 ± 19.8</td><td class="n">99.6 ± 0.7</td><td class="n">+12.5</td></tr>
+            <tr class="key"><td>U2R</td><td class="n">91.0 ± 8.5</td><td class="n">99.2 ± 1.4</td><td class="n">+8.2</td></tr>
+          </tbody>
+        </table>
+        <figcaption>The gated arm is also far more stable across seeds.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- 24 Drift S1 -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">The drift signal rises and falls back, but never reaches the gate’s threshold</h2>
+    <figure class="reveal">
+      <div class="fig-scroll">
+        <svg viewBox="0 0 1000 290" role="img" aria-label="D_t per round on S1 stream for seed 5009 with drift threshold 0.10">
+          <rect x="460" y="15" width="440" height="225" fill="var(--accent-dim)"/>
+          <text x="470" y="38" font-size="16" class="acc mono">domain_u normals injected</text>
+          <line class="grid" x1="70" y1="240" x2="900" y2="240"/>
+          <line x1="70" y1="56.7" x2="900" y2="56.7" stroke="var(--risk)" stroke-width="2" stroke-dasharray="8 6"/>
+          <text x="80" y="44" font-size="17" class="risk">drift_hi starts at D_t = 0.10</text>
+          <text x="58" y="246" font-size="15" class="dim mono" text-anchor="end">0</text>
+          <text x="58" y="62" font-size="15" class="dim mono" text-anchor="end">0.10</text>
+          <polyline class="line" stroke="var(--accent)" stroke-width="3.5" points="80,216.2 165,212.5 250,210.7 335,212.5 420,216.2 505,179.5 590,152 675,130 760,168.5 845,186.8"/>
+          <g fill="var(--accent)"><circle cx="675" cy="130" r="6"/></g>
+          <text x="690" y="124" font-size="18" class="halo" font-weight="600">peak 0.060</text>
+          <text x="80" y="275" font-size="15" class="dim mono">round 0</text>
+          <text x="800" y="275" font-size="15" class="dim mono">round 9</text>
+        </svg>
+      </div>
+      <figcaption>S1, seed 5009: D_t from 0.013 to <b>0.060</b> and back to 0.029; PSI_frozen stays high (0.004 → ≈ 0.08). Same shape on 3 seeds. The injected service is predicted attack <b>100 %</b> of the time, so no label-free arm can learn it is normal.</figcaption>
+    </figure>
+  </section>
+
+  <!-- 25 Analyst arm -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">A small analyst budget fixes what no label-free rule can</h2>
+    <div class="split split--wide reveal">
+      <figure>
+        <div class="bars">
+          <div class="bar bar--risk"><span class="bar__label">A4</span><span class="bar__track"><span class="bar__fill" style="width:100%"></span></span><span class="bar__val">100 %</span></div>
+          <div class="bar bar--key"><span class="bar__label">A4 + β 0.10</span><span class="bar__track"><span class="bar__fill" style="width:17.7%"></span></span><span class="bar__val">17.7 %</span></div>
+        </div>
+        <figcaption style="margin-bottom:22px">Test FPR on the injected service (domain_u normals).</figcaption>
+        <div class="bars">
+          <div class="bar"><span class="bar__label">A4</span><span class="bar__track"><span class="bar__fill" style="width:80.6%"></span></span><span class="bar__val">32.2 %</span></div>
+          <div class="bar bar--key"><span class="bar__label">A4 + β 0.10</span><span class="bar__track"><span class="bar__fill" style="width:57.8%"></span></span><span class="bar__val">23.1 %</span></div>
+        </div>
+        <figcaption>Overall test FPR, scale 0–40. F1 87.8 → 90.4.</figcaption>
+      </figure>
+      <div class="callout">
+        <span class="chip chip--warn">Uses labels · reported separately</span>
+        <p>An analyst labels the top 10 % of each batch by risk R from the Review queue: <b>200 labels per round</b>.</p>
+        <p>≈ 90 % of the labelled Review items are real normals predicted as attack.</p>
+        <p>After ≈ 1,000 labels (5 rounds), the mode FPR drops to 12–22 % and stays there.</p>
+        <p>One seed, 60,000-row stream. Confirm on Kaggle.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 26 Buffer + XAI -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">The buffer flattens cost at no accuracy loss; the XAI gate adds nothing</h2>
+    <div class="split reveal">
+      <figure>
+        <p class="slide__label" style="margin-bottom:14px">Last-round ÷ first-round seconds</p>
+        <div class="bars">
+          <div class="bar"><span class="bar__label">A0</span><span class="bar__track"><span class="bar__fill" style="width:83.5%"></span><span class="bar__target" style="left:60%"></span></span><span class="bar__val">1.67×</span></div>
+          <div class="bar"><span class="bar__label">A4</span><span class="bar__track"><span class="bar__fill" style="width:66%"></span><span class="bar__target" style="left:60%"></span></span><span class="bar__val">1.32×</span></div>
+          <div class="bar bar--key"><span class="bar__label">A5</span><span class="bar__track"><span class="bar__fill" style="width:56.5%"></span><span class="bar__target" style="left:60%"></span></span><span class="bar__val">1.13×</span></div>
+        </div>
+        <figcaption>Dashed line = 1.2× limit. A5 vs A4: |ΔF1| ≤ 0.16, |ΔFPR| ≤ 0.69 pp.</figcaption>
+      </figure>
+      <figure>
+        <p class="slide__label" style="margin-bottom:14px">Mean A_XAI agreement</p>
+        <div class="bars">
+          <div class="bar"><span class="bar__label">right labels</span><span class="bar__track"><span class="bar__fill" style="width:58%"></span></span><span class="bar__val">0.24</span></div>
+          <div class="bar bar--risk"><span class="bar__label">wrong labels</span><span class="bar__track"><span class="bar__fill" style="width:37%"></span></span><span class="bar__val">0.15</span></div>
+        </div>
+        <figcaption>The signal is informative, but Accept was already 99 % precise. A6 vs A5: ΔF1 +0.04, ΔFPR −0.13 pp. IG completeness 97–99 %, surrogate R² ≥ 0.99. XAI stays as analyst explanations only.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- 27 Success criteria -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Five of eight success criteria pass on the dev proxy</h2>
+    <div class="reveal">
+      <table class="t">
+        <thead><tr><th>Criterion (§9)</th><th class="n">Target</th><th class="n">A3</th><th class="n">A5</th><th>Verdict</th></tr></thead>
+        <tbody>
+          <tr><td>NSL test FPR</td><td class="n">≤ 15 %</td><td class="n">21.65</td><td class="n">22.16</td><td><span class="chip chip--fail">Fail</span></td></tr>
+          <tr><td>NSL F1</td><td class="n">≥ 90.31</td><td class="n">90.48</td><td class="n">90.41</td><td><span class="chip chip--ok">Pass</span></td></tr>
+          <tr><td>F1 drop vs A0</td><td class="n">≤ 1.0</td><td class="n">+0.80</td><td class="n">+0.73</td><td><span class="chip chip--ok">Pass</span></td></tr>
+          <tr><td>Label precision trend</td><td class="n">non-decreasing</td><td class="n">+0.021</td><td class="n">+0.019</td><td><span class="chip chip--ok">Pass</span></td></tr>
+          <tr><td>ECE vs A0 (61.37)</td><td class="n">lower</td><td class="n">8.83</td><td class="n">8.63</td><td><span class="chip chip--ok">Pass</span></td></tr>
+          <tr><td>Cost per round</td><td class="n">≤ 1.2×</td><td class="n">–</td><td class="n">1.13</td><td><span class="chip chip--ok">Pass</span></td></tr>
+          <tr><td>Zero-day proxy (S2 R2L)</td><td class="n">≥ 90 %</td><td class="n">74.85</td><td class="n">–</td><td><span class="chip chip--fail">Fail</span></td></tr>
+          <tr><td>Zero-day drop vs A0</td><td class="n">≤ 2 pp</td><td class="n">−4.03</td><td class="n">–</td><td><span class="chip chip--fail">Fail</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 28 Deviations -->
+  <section class="slide">
+    <h2 class="slide__heading reveal">Each deviation from the spec is a flag, and the spec value runs beside it</h2>
+    <div class="reveal">
+      <table class="t">
+        <thead><tr><th>Flag (default = spec)</th><th>Used in</th><th>Why</th></tr></thead>
+        <tbody>
+          <tr><td>--prototypes 1</td><td>A1+</td><td>Spec fallback: K = auto raised FPR (23.1 vs 16.5)</td></tr>
+          <tr><td>--calib classwise</td><td>A2+</td><td>Single T stuck at 20; no predicted normal could reach conf_hi</td></tr>
+          <tr><td>--psi_ref pred_normal</td><td>A4+</td><td>Reference and batch were different subsets: PSI 1.37 with no drift</td></tr>
+          <tr><td>--drift_scope both</td><td>A4+</td><td>The injected mode is predicted attack, so predicted-normal PSI never saw it</td></tr>
+          <tr><td>--buffer_mult 0.2</td><td>A5+</td><td>3·|X₀| binds only near round 50 of 51; cost could not stay flat</td></tr>
+          <tr><td>grid mult {0.1, 0.2, 0.3}</td><td>§7.3</td><td>Spec values {2, 3, 4} never bind on NSL</td></tr>
+          <tr><td>TreeSHAP via LightGBM</td><td>A6</td><td><code>pred_contrib</code> is exact TreeSHAP; no <code>shap</code> package</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 29 Kaggle -->
+  <section class="slide">
+    <p class="slide__label reveal">Status · Kaggle</p>
+    <h2 class="slide__heading reveal">The full 5-seed runs move to a resumable Kaggle notebook</h2>
+    <div class="split reveal">
+      <ol class="steps">
+        <li><div><b>Baseline phase done.</b> <span>A0 × 5 seeds on NSL and UNSW. G9 chose <b>800 epochs</b> for UNSW: acc 89.51 / F1 90.07 vs 88.44 / 89.61 at 300.</span></div></li>
+        <li><div><b>Bug fixed.</b> <span>Loading a cached checkpoint on GPU moved the CPU RNG state to CUDA and crashed. Now restored on CPU; results unchanged.</span></div></li>
+        <li><div><b>Next.</b> <span>Grid → core arms → ablations → shift streams → analyst arm → sweep → aggregate.</span></div></li>
+      </ol>
+      <div class="callout">
+        <span class="chip chip--info">Runner</span>
+        <p>One job per (arm, dataset, seed); 3 parallel workers on T4 × 2.</p>
+        <p>No job starts after 10.6 h; state in <code>runner_state.json</code>; finished runs are skipped, so a new session resumes.</p>
+        <p>Outputs: <code>main.md</code>, <code>headline.md</code>, 6 plots, per-seed check that the original script and A0 match.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 30 Takeaways -->
+  <section class="slide">
+    <p class="slide__label reveal">What to remember</p>
+    <h2 class="slide__heading reveal">The gate solves label quality; FPR is a decision-threshold problem</h2>
+    <div class="cells cells--3 reveal">
+      <div class="cell"><span class="chip chip--ok" style="align-self:flex-start">Holds</span><h3>Trusted labels only</h3><p>Accept-tier precision ≈ 99 % and flat, vs ≈ 80 % for every baseline label. F1 ≥ paper − 0.5. ECE 61 → 9.</p></div>
+      <div class="cell"><span class="chip chip--fail" style="align-self:flex-start">Does not hold yet</span><h3>Lower FPR</h3><p>The posterior head over-weights attacks, and the gate starves the normal class of hard examples. Both raise FPR.</p></div>
+      <div class="cell"><span class="chip chip--warn" style="align-self:flex-start">Open</span><h3>What decides it</h3><p>Kaggle full runs on 5 seeds and both datasets. A new benign mode needs labels: the analyst arm shows ≈ 1,000 suffice.</p></div>
+    </div>
+    <p class="slide__meta reveal"><span>Source: results/PROGRESS.md · results/tables/dev.md · SPEC.md</span></p>
+  </section>
+
+</div>
+
+<script>
+  function autoFit() {
+    document.querySelectorAll('.slide__kpi-val').forEach(function(el) {
+      if (el.scrollWidth > el.clientWidth) {
+        el.style.transform = 'scale(' + el.clientWidth / el.scrollWidth + ')'; el.style.transformOrigin = 'left top';
+        el.closest('.slide').setAttribute('data-auto-fit', 'KPI value');
+      }
+    });
+    document.querySelectorAll('.slide--quote blockquote').forEach(function(el) {
+      var len = el.textContent.trim().length;
+      if (len > 150) {
+        el.style.fontSize = Math.max(16, Math.round(parseFloat(getComputedStyle(el).fontSize) * Math.max(.5, 150 / len))) + 'px';
+        el.closest('.slide').setAttribute('data-auto-fit', 'quote');
+      }
+    });
+  }
+  function checkSlideOverflow() {
+    var failures = [];
+    document.querySelectorAll('.slide').forEach(function(slide, i) {
+      var excess = Math.ceil(slide.scrollHeight - slide.clientHeight), fit = slide.getAttribute('data-auto-fit');
+      if (excess > 1 || fit) {
+        slide.setAttribute('data-slide-check', excess > 1 ? 'overflow' : 'auto-fit');
+        slide.setAttribute('data-slide-check-label', excess > 1 ? 'OVERFLOW — split or reduce (' + excess + 'px)' : 'AUTO-FIT USED — review budget (' + fit + ')');
+        failures.push('Slide ' + (i + 1) + ': ' + (excess > 1 ? 'vertical overflow ' + excess + 'px' : 'autoFit: ' + fit));
+      } else {
+        slide.removeAttribute('data-slide-check'); slide.removeAttribute('data-slide-check-label');
+      }
+    });
+    if (failures.length) console.error('Slide delivery check failed. ' + failures.join(' | ') + '. Split or reduce content; autoFit is only a safety net.');
+    else console.info('Slide delivery check passed: no vertical overflow or autoFit fallback.');
+    return failures;
+  }
+  function finishSlideRender() {
+    autoFit();
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    (document.fonts ? document.fonts.ready : Promise.resolve()).then(function() { requestAnimationFrame(checkSlideOverflow); });
+  }
+
+  function SlideEngine() {
+    this.deck = document.querySelector('.deck');
+    this.slides = [].slice.call(document.querySelectorAll('.slide'));
+    this.current = 0; this.total = this.slides.length;
+    this.storeKey = ['visual-explainer:slide-deck', location.pathname, document.title, this.total].join(':');
+    this.buildChrome(); this.bindEvents(); this.observe(); this.restore(); this.update();
+  }
+  SlideEngine.prototype.titleOf = function(i) {
+    var el = this.slides[i].querySelector('.slide__hero,.slide__heading,blockquote');
+    var t = el ? el.textContent.trim().replace(/\s+/g, ' ') : 'Slide ' + (i + 1);
+    return t.length > 58 ? t.slice(0, 56) + '…' : t;
+  };
+  SlideEngine.prototype.make = function(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text) el.textContent = text; return el; };
+  SlideEngine.prototype.buildChrome = function() {
+    var self = this;
+    this.bar = document.body.appendChild(this.make('div', 'deck-progress'));
+    var dots = this.make('nav', 'deck-dots'); dots.setAttribute('aria-label', 'Slide navigation');
+    this.slides.forEach(function(_, i) {
+      var title = self.titleOf(i), d = self.make('button', 'deck-dot');
+      d.type = 'button'; d.setAttribute('aria-label', 'Go to slide ' + (i + 1) + ': ' + title);
+      d.appendChild(self.make('span', 'deck-dot-label', title)); d.onclick = function() { self.goTo(i); };
+      dots.appendChild(d);
+    });
+    document.body.appendChild(dots); this.dots = [].slice.call(dots.children);
+    this.counter = document.body.appendChild(this.make('div', 'deck-counter')); this.counter.setAttribute('aria-live', 'polite');
+    this.hints = document.body.appendChild(this.make('div', 'deck-hints', '← → · O outline · ? help'));
+    this.hintTimer = setTimeout(function() { self.hints.classList.add('faded'); }, 4500);
+    this.overlay = this.make('div', 'deck-overlay'); this.overlay.setAttribute('aria-hidden', 'true');
+    this.panel = this.make('div', 'deck-panel'); this.panel.setAttribute('role', 'dialog'); this.panel.setAttribute('aria-modal', 'true'); this.panel.tabIndex = -1;
+    this.overlay.appendChild(this.panel); document.body.appendChild(this.overlay);
+    this.overlay.addEventListener('click', function(e) { if (e.target === self.overlay) self.closeOverlay(); });
+  };
+  SlideEngine.prototype.openOverlay = function(mode) {
+    var self = this, title = mode === 'help' ? 'Keyboard' : 'Outline';
+    this.panel.replaceChildren(this.make('div', 'deck-panel__header', title)); this.panel.setAttribute('aria-label', title);
+    if (mode === 'help') {
+      [['next', '→ / ↓ / Space'], ['previous', '← / ↑'], ['first / last', 'Home / End'], ['outline', 'O'], ['help', '?'], ['close', 'Esc']].forEach(function(r) {
+        var row = self.make('div', 'deck-help-row'); row.append(self.make('span', '', r[0]), self.make('kbd', '', r[1])); self.panel.appendChild(row);
+      });
+    } else {
+      this.slides.forEach(function(_, i) {
+        var b = self.make('button', 'deck-panel__button'); b.type = 'button';
+        if (i === self.current) b.setAttribute('aria-current', 'true');
+        b.append(self.make('span', 'deck-panel__number', String(i + 1)), self.make('span', '', self.titleOf(i)));
+        b.onclick = function() { self.goTo(i); self.closeOverlay(); }; self.panel.appendChild(b);
+      });
+    }
+    this.lastFocus = document.activeElement; this.overlay.classList.add('open'); this.overlay.setAttribute('aria-hidden', 'false'); this.panel.focus(); this.fadeHints();
+  };
+  SlideEngine.prototype.closeOverlay = function() {
+    this.overlay.classList.remove('open'); this.overlay.setAttribute('aria-hidden', 'true');
+    if (this.lastFocus && this.lastFocus.focus) this.lastFocus.focus();
+  };
+  SlideEngine.prototype.bindEvents = function() {
+    var self = this;
+    document.addEventListener('keydown', function(e) {
+      if (e.target.closest('.diagram-shell,.fig-scroll,.table-scroll,.code-scroll,input,textarea,select,[contenteditable]')) return;
+      var open = self.overlay.classList.contains('open');
+      if (e.key === 'Escape' && open) { e.preventDefault(); self.closeOverlay(); return; }
+      if (e.key === 'o' || e.key === 'O' || e.key === '?') { e.preventDefault(); open ? self.closeOverlay() : self.openOverlay(e.key === '?' ? 'help' : 'outline'); return; }
+      if (open) return;
+      if (['ArrowDown', 'ArrowRight', ' ', 'PageDown'].indexOf(e.key) > -1) { e.preventDefault(); self.goTo(self.current + 1); }
+      else if (['ArrowUp', 'ArrowLeft', 'PageUp'].indexOf(e.key) > -1) { e.preventDefault(); self.goTo(self.current - 1); }
+      else if (e.key === 'Home') { e.preventDefault(); self.goTo(0); }
+      else if (e.key === 'End') { e.preventDefault(); self.goTo(self.total - 1); }
+      self.fadeHints();
+    });
+    addEventListener('hashchange', function() { var i = self.fromHash(); if (i !== null && i !== self.current) self.goTo(i); });
+    var y0;
+    this.deck.addEventListener('touchstart', function(e) { y0 = e.touches[0].clientY; }, { passive: true });
+    this.deck.addEventListener('touchend', function(e) { var dy = y0 - e.changedTouches[0].clientY; if (Math.abs(dy) > 50) self.goTo(self.current + (dy > 0 ? 1 : -1)); });
+  };
+  SlideEngine.prototype.fromHash = function() { var m = /^#(?:slide-)?(\d+)$/.exec(location.hash); var i = m ? +m[1] - 1 : -1; return i >= 0 && i < this.total ? i : null; };
+  SlideEngine.prototype.restore = function() {
+    var i = this.fromHash();
+    if (i === null) { try { var j = parseInt(localStorage.getItem(this.storeKey), 10); if (j > 0 && j < this.total) i = j; } catch (e) {} }
+    if (i) { var self = this; this.current = i; setTimeout(function() { self.slides[i].scrollIntoView({ block: 'start', behavior: 'instant' }); }, 60); }
+  };
+  SlideEngine.prototype.observe = function() {
+    var self = this, obs = new IntersectionObserver(function(entries) {
+      entries.forEach(function(en) { if (en.isIntersecting) { en.target.classList.add('visible'); self.current = self.slides.indexOf(en.target); self.update(); } });
+    }, { threshold: .5 });
+    this.slides.forEach(function(s) { obs.observe(s); });
+  };
+  SlideEngine.prototype.goTo = function(i) { this.slides[Math.max(0, Math.min(i, this.total - 1))].scrollIntoView({ behavior: 'smooth' }); };
+  SlideEngine.prototype.update = function() {
+    var c = this.current, pct = Math.round((c + 1) / this.total * 100);
+    this.bar.style.width = pct + '%';
+    this.dots.forEach(function(d, i) { i === c ? d.setAttribute('aria-current', 'true') : d.removeAttribute('aria-current'); });
+    this.counter.textContent = (c + 1) + ' / ' + this.total + ' · ' + pct + '%';
+    try { history.replaceState(null, '', '#slide-' + (c + 1)); } catch (e) {}
+    try { localStorage.setItem(this.storeKey, String(c)); } catch (e) {}
+  };
+  SlideEngine.prototype.fadeHints = function() { clearTimeout(this.hintTimer); this.hints.classList.add('faded'); };
+
+  new SlideEngine();
+  finishSlideRender();
+</script>
+</body>
+</html>

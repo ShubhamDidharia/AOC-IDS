@@ -3,16 +3,18 @@
 Each job is one `run.py` invocation for ONE seed (or one run of the unmodified `online_training.py`), so work is
 saved run by run and a later session resumes where this one stopped (finished result files are skipped).
 
-Phases, in order (any subset):
-  baseline    unmodified AOC-IDS script (online_training.py, NSL and UNSW, all 5 seeds in one process each),
-              A0 NSL, A0 UNSW at every candidate initial-epoch setting (SPEC §2 G9) → choose UNSW epochs
+Phases, in priority order (any subset). Default = everything except `baseline` (~4 h on Kaggle T4 x2, 4 workers):
+  baseline    (optional, off by default) unmodified online_training.py (NSL, UNSW) and A0 UNSW at every candidate
+              initial-epoch setting (SPEC §2 G9). Done once on Kaggle (2026-12-06): G9 -> 800, see results/unsw_epochs.json
   grid        §7.3 grid (scripts/grid.py configs) on tuning seeds 101/102 → winner flags for every later run
-  core        A3, A5 (both datasets)
-  ablation    A1, A4, A6 (+ A2 if asked: its flags equal A3's after the K = 1 fallback)
-  shift       S1 benign_holdout (NSL, UNSW), S2 family_holdout (NSL)
-  analyst     A4 + review_budget 0.10 on S1 (USES stream labels, reported separately)
-  deviations  spec setting next to each recorded deviation
-  sweep       A0 flip_percent sweep (NSL)
+  core        A0, A3, A5, both datasets, all `seeds` (the headline numbers)
+  ablation    A1, A4, A6 on NSL and `ablation_unsw_arms` on UNSW, `aux_seeds` (+ A2 if asked: same flags as A3)
+  shift       S1 benign_holdout and S2 family_holdout on NSL (+ S1 on UNSW if `shift_unsw`), `aux_seeds`
+  analyst     A4 + review_budget 0.10 on S1 NSL (USES stream labels, reported separately), `aux_seeds`
+  deviations  spec setting next to each recorded deviation (NSL), `dev_seeds`
+  sweep       A0 flip_percent sweep (NSL), `aux_seeds`; flip 0.2 is the core A0 run itself
+Only the grid is a barrier (its winner feeds every later run); all later phases go into ONE queue in this order,
+so workers never sit idle at the tail of a phase.
 
 Parallelism: N workers, each a subprocess with its own GPU (round-robin over usable GPUs) and few BLAS threads.
 Two jobs that would train the same initial checkpoint (same dataset, seed, epochs, shift) never start together.
@@ -45,25 +47,31 @@ UNSW_FLAGS = ["--flip_percent", "0.05", "--sample_interval", "2784"]          # 
 FULL_STREAM = {"nsl": 100_779, "unsw": 140_273}                               # rows in the unlabelled stream
 EST_SEC = {"nsl": 600.0, "unsw": 1200.0}        # first guess, seconds per full-stream run (refined as runs finish)
 ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
+DEFAULT_PHASES = [p for p in ALL_PHASES if p != "baseline"]
 STATE_FILE = "runner_state.json"
 
 
 @dataclass
 class Settings:
     seeds: list = field(default_factory=lambda: [5009, 5010, 5011, 5012, 5013])
-    phases: list = field(default_factory=lambda: list(ALL_PHASES))
+    aux_seeds: list = field(default_factory=lambda: [5009, 5010, 5011])     # ablation/shift/analyst/sweep
+    dev_seeds: list = field(default_factory=lambda: [5009, 5010])           # deviations
+    phases: list = field(default_factory=lambda: list(DEFAULT_PHASES))
     run_original: dict = field(default_factory=lambda: {"nsl": True, "unsw": True})
-    unsw_epochs: object = "auto"            # "auto" (G9 choice) or an int
+    unsw_epochs: object = 800               # G9 result of the 2026-12-06 Kaggle run; "auto" redoes the choice
     unsw_epoch_options: tuple = (800, 300)
     grid_limit: int = 20_000                # stream rows per grid run (0 = full stream)
     grid_seeds: tuple = (101, 102)
     include_a2: bool = False
-    shift_arms: tuple = ("A0", "A3", "A4", "A5")
-    n_parallel: int = 3
+    ablation_unsw_arms: tuple = ("A1", "A4")  # A6 (stretch, XAI) on NSL only
+    shift_arms: tuple = ("A0", "A3", "A4")
+    shift_unsw: bool = False                # S1 on UNSW needs 5 new 800-epoch initial models (~3 GPU-h)
+    sweep_flips: tuple = ("0", "0.1", "0.3")
+    n_parallel: int = 4
     threads: int = 1
     gpus: list = field(default_factory=list)    # usable GPU indices as strings; [] = CPU
-    budget_h: float = 10.5
-    hard_stop_h: float = 11.25
+    budget_h: float = 4.0
+    hard_stop_h: float = 4.6
     stream_limit: int = 0                   # >0 only for quick tests of the pipeline itself
     out: str = "results"
 
@@ -169,32 +177,37 @@ def build_phase(name: str, S: Settings, st: dict) -> list[Job]:
                                  tag=tag_of(c), use_grid=False,
                                  extra=("--tau_acc", str(c["tau_acc"]), "--conf_hi_a", str(c["conf_hi_a"]),
                                         "--buffer_mult", str(c["buffer_mult"]))))
-    elif name in ("core", "ablation"):
-        arms = ["A3", "A5"] if name == "core" else (["A2"] if S.include_a2 else []) + ["A1", "A4", "A6"]
+    elif name == "core":
+        # A0 UNSW first: it trains each seed's 800-epoch initial model (the longest jobs), the rest fill around it
+        J += [run_job(S, st, name, "A0", "unsw", seed) for seed in S.seeds]
         for seed in S.seeds:
-            for ds in ("nsl", "unsw"):
-                J += [run_job(S, st, name, arm, ds, seed) for arm in arms]
+            J += [run_job(S, st, name, arm, "nsl", seed) for arm in ("A0", "A3", "A5")]
+            J += [run_job(S, st, name, arm, "unsw", seed) for arm in ("A3", "A5")]
+    elif name == "ablation":
+        nsl_arms = (["A2"] if S.include_a2 else []) + ["A1", "A4", "A6"]
+        for seed in S.aux_seeds:
+            J += [run_job(S, st, name, arm, "nsl", seed) for arm in nsl_arms]
+            J += [run_job(S, st, name, arm, "unsw", seed) for arm in S.ablation_unsw_arms]
     elif name == "shift":
-        for seed in S.seeds:
+        for seed in S.aux_seeds:
             for arm in S.shift_arms:
                 J.append(run_job(S, st, name, arm, "nsl", seed, shift="benign_holdout"))
-                J.append(run_job(S, st, name, arm, "unsw", seed, shift="benign_holdout"))
                 J.append(run_job(S, st, name, arm, "nsl", seed, shift="family_holdout"))
+                if S.shift_unsw:
+                    J.append(run_job(S, st, name, arm, "unsw", seed, shift="benign_holdout"))
     elif name == "analyst":
-        for seed in S.seeds:
-            for ds in ("nsl", "unsw"):
-                J.append(run_job(S, st, name, "A4", ds, seed, shift="benign_holdout", tag="rb0.10",
-                                 extra=("--review_budget", "0.10")))
+        for seed in S.aux_seeds:
+            J.append(run_job(S, st, name, "A4", "nsl", seed, shift="benign_holdout", tag="rb0.10",
+                             extra=("--review_budget", "0.10")))
     elif name == "deviations":
-        for seed in S.seeds:
+        for seed in S.dev_seeds:
+            J.append(run_job(S, st, name, "A5", "nsl", seed, tag="m3", extra=("--buffer_mult", "3")))
             J.append(run_job(S, st, name, "A1", "nsl", seed, tag="kauto", extra=("--prototypes", "auto")))
-            J.append(run_job(S, st, name, "A1", "unsw", seed, tag="kauto", extra=("--prototypes", "auto")))
             J.append(run_job(S, st, name, "A3", "nsl", seed, tag="t1", extra=("--calib", "single")))
             J.append(run_job(S, st, name, "A3", "nsl", seed, tag="pi05", extra=("--fix_pi", "0.5")))
-            J.append(run_job(S, st, name, "A5", "nsl", seed, tag="m3", extra=("--buffer_mult", "3")))
     elif name == "sweep":
-        for seed in S.seeds:
-            for f in ("0", "0.05", "0.1", "0.2", "0.3"):
+        for seed in S.aux_seeds:
+            for f in S.sweep_flips:
                 J.append(run_job(S, st, name, "A0", "nsl", seed, tag=f"flip{f}", extra=("--flip_percent", f)))
     else:
         raise ValueError(f"unknown phase {name}")
@@ -382,10 +395,12 @@ class Runner:
                 j = fits[0]
                 pending.remove(j)
                 self._launch(j, slot)
-            mine = [j for j, *_ in self.running.values() if j.blocking and jobs and j.phase == jobs[0].phase]
+            ids = {id(x) for x in jobs}
+            mine = [j for j, *_ in self.running.values() if j.blocking and id(j) in ids]
             if not mine and (not pending or not any(self.elapsed() + self.est(j) <= S.budget_h * 3600 for j in pending)):
                 if pending:
-                    self.log(f"[{self._clock()}] budget: {len(pending)} job(s) of this phase deferred to the next session")
+                    self.log(f"[{self._clock()}] budget: {len(pending)} job(s) deferred to the next session: "
+                             + ", ".join(j.name for j in pending))
                     self.stats["deferred"] += [j.name for j in pending]
                     if not self.running:
                         self.stopped = True
@@ -416,7 +431,7 @@ def run_all(S: Settings, log=print) -> dict:
     log(f"runner: phases {S.phases}, seeds {S.seeds}, {S.n_parallel} workers x {S.threads} threads, "
         f"GPUs {S.gpus or 'none (CPU)'}, budget {S.budget_h} h (hard stop {S.hard_stop_h} h)")
     try:
-        for ph in [p for p in ALL_PHASES if p in S.phases]:
+        for ph in [p for p in ("baseline", "grid") if p in S.phases]:      # barriers: their result feeds later runs
             if R.stopped:
                 break
             jobs = build_phase(ph, S, st)
@@ -426,6 +441,13 @@ def run_all(S: Settings, log=print) -> dict:
                 st["unsw_epochs"] = choose_unsw_epochs(S, st, log)
             if ph == "grid" and not R.stopped:
                 st["grid_flags"] = select_grid(S, st, log)
+            R.save_state({"unsw_epochs": st["unsw_epochs"], "grid_flags": st["grid_flags"]})
+        rest = [p for p in ALL_PHASES if p in S.phases and p not in ("baseline", "grid")]
+        if rest and not R.stopped:
+            jobs = [j for ph in rest for j in build_phase(ph, S, st)]       # one queue, priority = phase order
+            counts = {ph: sum(j.phase == ph for j in jobs) for ph in rest}
+            log(f"\n=== phases {', '.join(f'{k} ({v})' for k, v in counts.items())}: {len(jobs)} jobs in one queue ===")
+            R.execute(jobs)
             R.save_state({"unsw_epochs": st["unsw_epochs"], "grid_flags": st["grid_flags"]})
         if R.running:                                    # unmodified-script runs may still be going
             log("\nwaiting for: " + ", ".join(j.name for j, *_ in R.running.values()))
@@ -450,22 +472,25 @@ def run_all(S: Settings, log=print) -> dict:
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--phases", default=",".join(ALL_PHASES))
+    ap.add_argument("--phases", default=",".join(DEFAULT_PHASES))
     ap.add_argument("--seeds", default="5009,5010,5011,5012,5013")
+    ap.add_argument("--aux_seeds", default="5009,5010,5011")
+    ap.add_argument("--dev_seeds", default="5009,5010")
     ap.add_argument("--no_original", action="store_true")
-    ap.add_argument("--unsw_epochs", default="auto")
+    ap.add_argument("--unsw_epochs", default="800")
     ap.add_argument("--unsw_epoch_options", default="800,300")
     ap.add_argument("--grid_limit", type=int, default=20_000)
     ap.add_argument("--grid_seeds", default="101,102")
-    ap.add_argument("--parallel", type=int, default=3)
+    ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--gpus", default="", help="e.g. '0,1'; empty = CPU")
-    ap.add_argument("--budget_h", type=float, default=10.5)
-    ap.add_argument("--hard_stop_h", type=float, default=11.25)
+    ap.add_argument("--budget_h", type=float, default=4.0)
+    ap.add_argument("--hard_stop_h", type=float, default=4.6)
     ap.add_argument("--stream_limit", type=int, default=0)
     ap.add_argument("--out", default="results")
     a = ap.parse_args(argv)
     S = Settings(seeds=[int(s) for s in a.seeds.split(",")], phases=a.phases.split(","),
+                 aux_seeds=[int(s) for s in a.aux_seeds.split(",")], dev_seeds=[int(s) for s in a.dev_seeds.split(",")],
                  run_original={"nsl": not a.no_original, "unsw": not a.no_original},
                  unsw_epochs=a.unsw_epochs if a.unsw_epochs == "auto" else int(a.unsw_epochs),
                  unsw_epoch_options=tuple(int(e) for e in a.unsw_epoch_options.split(",")),

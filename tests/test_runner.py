@@ -29,7 +29,8 @@ def test_parse_original_log():
 
 
 def test_phase_jobs(tmp_path):
-    S = kr.Settings(seeds=[5009, 5010], out=str(tmp_path), run_original={"nsl": True, "unsw": False})
+    S = kr.Settings(seeds=[5009, 5010], aux_seeds=[5009, 5010, 5011], out=str(tmp_path), unsw_epochs="auto",
+                    run_original={"nsl": True, "unsw": False})
     st = {"unsw_epochs": 800, "grid_flags": ["--tau_acc=0.4"]}
     base = kr.build_phase("baseline", S, st)
     assert [j.name for j in base][:2] == ["original_nsl", "A0_nsl_5009"]
@@ -39,13 +40,25 @@ def test_phase_jobs(tmp_path):
     assert len(grid) == 2 + 27 * 2 and all("--tau_acc=0.4" not in j.cmd for j in grid)      # grid ignores winner
     assert all(j.out.parent.name == "grid" and "_smoke20000" in j.name for j in grid)
     core = kr.build_phase("core", S, st)
-    assert len(core) == 2 * 2 * 2 and all("--tau_acc=0.4" in j.cmd for j in core)           # winner applied
+    assert len(core) == 2 * 3 * 2 and all("--tau_acc=0.4" in j.cmd for j in core)           # winner applied
+    assert [j.name for j in core[:2]] == ["A0_unsw_5009", "A0_unsw_5010"]                  # long jobs first
     unsw = next(j for j in core if j.ds == "unsw")
     assert unsw.cmd[unsw.cmd.index("--epochs") + 1] == "800" and "2784" in unsw.cmd
     dev = kr.build_phase("deviations", S, st)
     m3 = next(j for j in dev if j.name.endswith("_m3"))
     assert m3.cmd.index("--buffer_mult") > m3.cmd.index("--tau_acc=0.4")                    # explicit flag wins
-    assert len(kr.build_phase("shift", S, st)) == 2 * 4 * 3
+    assert len(kr.build_phase("shift", S, st)) == 3 * 3 * 2                                 # aux seeds, NSL only
+
+
+def test_default_plan_size():
+    """The default Kaggle plan (no baseline) stays ~4 h: guard against the job list silently growing back."""
+    S = kr.Settings()
+    st = {"unsw_epochs": 800, "grid_flags": []}
+    assert "baseline" not in S.phases and S.n_parallel == 4
+    n = {ph: len(kr.build_phase(ph, S, st)) for ph in S.phases}
+    assert n == {"grid": 56, "core": 30, "ablation": 15, "shift": 18, "analyst": 3, "deviations": 8, "sweep": 9}
+    assert sum(1 for ph in ("ablation", "shift", "analyst", "deviations", "sweep")
+               for j in kr.build_phase(ph, S, st) if j.ds == "unsw") == 6                   # no new UNSW models
 
 
 def _dummy(name, key, sec, tmp_path, phase="core"):
