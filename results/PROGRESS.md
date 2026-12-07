@@ -400,3 +400,22 @@ Loose ends from Phases 0–7 fixed; everything below is ready for the full runs.
 - UNSW A0 (run 2, stream pseudo-labels, per seed 5009–5013): FPR 0.37 / 1.54 / 3.76 / 0.84 / 1.10, recall 73.9 / 83.9 / 87.7 / 80.3 / 81.7; its test FPR / recall are a few points higher on every seed. So beating A0 on test FPR **and** F1 needs a stream FPR no higher than A0's at a much higher recall.
 - **New option `--target_fpr f`** (probe only): threshold so that the false-positive rate on the X0 normals = f (an FPR budget, controls the thesis's main metric directly); alternative to `--target_recall`.
 - **Pre-registered UNSW selection (written before any UNSW tuning result):** arm A5 (the full method, the headline arm), seeds 5009/5010 with the run-2 Kaggle initial models, full streams, `--stream_only` (stream ground truth only, the test set is never evaluated; the UNSW tuning-seed models could not be trained locally in time, so the reporting seeds' STREAMS are used: their labels are training-file labels, disjoint from the test set). Candidates: target_recall ∈ {0.90, 0.95}, target_fpr ∈ {0.005, 0.01, 0.02}. Rule: among candidates whose pooled stream FPR ≤ A0's pooled stream FPR (same seeds), the highest pooled stream F1; if none, SPEC §7.3 (lowest stream FPR among those with stream F1 ≥ A0's).
+
+### 2026-12-07 — C5 drift lock-up fix + UNSW operating point (run 3, final before Kaggle)
+- **Bug found by the first UNSW A5 tuning pass:** the EMA reference of the predicted-normal PSI absorbed only *accepted* normals (SPEC §4.5 step 4). With the probe head, Accept leaves the novel / low-confidence tail to Quarantine, so the EMA reference became a biased sample: PSI_frozen 0.03–0.05 every round (no drift; the stream is a random split) but PSI_ema 0.03 → 0.19 in 5 rounds, drift_hi switched on, Accept fell 86 % → 0 % from round 6 to the end, and with nothing accepted the reference never updated again (lock-up). Those 4 runs are kept in `tuning/invalid_drift_lockup/` and not used.
+- **DEVIATION `--psi_absorb pred_normal`** (default `accepted` = SPEC; used by A4–A6): the EMA reference absorbs all of the batch's predicted normals, the same population it is compared with. D_t still only routes to Review; the anchor reservoir (which moves the prototypes) still takes only gated, confident, non-novel accepted normals. Test: `tests/test_drift_shift.py::test_absorbing_a_biased_subset_locks_up_but_pred_normal_absorb_does_not`. After the fix, Accept is 78–85 % in every round and D_t peaks at round 0 (≤ 0.155, contamination of predicted normals by missed attacks) and decays to ~0.01.
+- **UNSW tuning (pre-registered rule above; A5, seeds 5009/5010, full streams, `--stream_only`, test set never evaluated)**, pooled stream metrics (`tuning/summary.md`):
+
+| config | stream F1 | stream FPR | stream recall | per-seed F1 / FPR | Accept | Accept precision |
+|---|---|---|---|---|---|---|
+| A0 | 88.01 | 0.96 | 78.94 | 84.92 / 0.37, 90.92 / 1.54 | — | — |
+| A5 target_fpr 0.005 | **89.66** | **0.89** | 81.59 | 89.51 / 0.86, 89.81 / 0.91 | 78.5 % | 99.69 % |
+| A5 target_fpr 0.01 | 91.40 | 1.55 | 84.77 | 91.25 / 1.52, 91.54 / 1.58 | 81.1 % | 99.51 % |
+| A5 target_fpr 0.02 | 93.07 | 2.84 | 88.20 | 92.92 / 2.78, 93.22 / 2.91 | 82.9 % | 99.28 % |
+| A5 target_recall 0.90 | 93.62 | 3.45 | 89.44 | 93.51 / 3.44, 93.73 / 3.47 | 83.5 % | 99.20 % |
+| A5 target_recall 0.95 | 95.33 | 7.58 | 94.32 | 95.26 / 7.37, 95.40 / 7.79 | 85.2 % | 98.87 % |
+
+  Rule → **target_fpr = 0.005** (the only candidate with pooled stream FPR ≤ A0's), frozen in `ueft/config.py` `PROBE` for A1–A6. On the stream it beats A0 on all three metrics at once (F1 +1.65, FPR −0.07 pp, recall +2.65) and is much more stable across seeds. Caveat, stated before the Kaggle run: UNSW's test FPR is several points above its stream FPR for A0 on every seed (per-split scaling, SPEC G7), so the test gap may differ from the stream gap; the higher-recall points trade FPR for F1 and were not selected, because the thesis's main claim is FPR at equal or better F1.
+- Smoke (A5, seed 5009, `--stream_limit 8000`, run-2 initial model): runs end to end; final `{tp 38973, fp 1975, tn 35025, fn 6359, f1 0.903, fpr 0.053, auroc 0.970, ece 0.007}` (reduced stream, not a result, not used for any choice). UNSW S1 smoke (2-epoch model) also runs end to end.
+- Local note: 4 parallel UNSW runs ran out of RAM on this laptop (2 runs re-run at 2-way); not an issue on Kaggle (one run per GPU).
+- `pytest -q`: 49 passed, 1 skipped.

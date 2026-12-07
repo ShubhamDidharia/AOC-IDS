@@ -67,8 +67,13 @@ class Config:
 # Run 3 (DEVIATION, user decision 2026-12-07): A1-A6 use the probe decision (ueft/head.py) instead of the 1-D
 # mixture. PROBE_R frozen by the pre-registered rule (SPEC §7.3 metric: lowest pooled stream FPR among r with stream
 # F1 >= A0's) on tuning seeds 101/102, NSL, full streams, --stream_only (no test evaluation); tuning/summary.md:
-# A0 F1 86.30 / FPR 25.72; r 0.95: 96.93 / 0.86; r 0.97: 96.57 / 3.34; r 0.98: 95.04 / 7.08. Reused on UNSW.
-PROBE = dict(decision="probe", target_recall=0.95)
+# A0 F1 86.30 / FPR 25.72; r 0.95: 96.93 / 0.86; r 0.97: 96.57 / 3.34; r 0.98: 95.04 / 7.08.
+# UNSW-only (user decision 2026-12-07): operating point re-selected by the pre-registered UNSW rule (results/PROGRESS.md:
+# among candidates with pooled stream FPR <= A0's, highest pooled stream F1), arm A5, seeds 5009/5010, full streams,
+# --stream_only (no test evaluation), after the --psi_absorb fix. Pooled stream F1 / FPR / recall (tuning/summary.md):
+# A0 88.01 / 0.96 / 78.94; fpr 0.005: 89.66 / 0.89 / 81.59 (only candidate within A0's FPR); fpr 0.01: 91.40 / 1.55;
+# fpr 0.02: 93.07 / 2.84; rec 0.90: 93.62 / 3.45; rec 0.95: 95.33 / 7.58.
+PROBE = dict(decision="probe", target_recall=0.0, target_fpr=0.005)
 PRESETS: dict[str, dict] = {
     "A0": dict(head="legacy", prototypes="1"),     # AOC-IDS reproduced (flip on)
     # A1 = posterior head (flip on). Phase 1 FALLBACK (SPEC §6, user decision 2026-12-06): K = 1, because
