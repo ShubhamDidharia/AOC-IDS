@@ -40,9 +40,9 @@ This notebook runs the whole final experiment of the project (SPEC §6 Phase 7) 
 5. **Crash safety:** after every finished run, `/kaggle/working/ueft_resume.zip` is refreshed (results + saved models + state). To resume in a new session, add the `ueft-results` dataset (or that zip uploaded as a dataset, or this notebook's output) with *Add Input* and run again: finished runs are skipped.
 6. **Results** are at the bottom: the headline table, the full tables, and the plots, all inside `ueft_results.zip`.
 
-**Run 3 (this version): UNSW-NB15 only, UEFT-IDS with the probe decision head.** Run 2 showed that every 1-D two-Gaussian decision (the SPEC head and AOC-IDS's own) puts the boundary in the wrong place: the normal scores are a narrow spike with a long tail (on UNSW the SPEC head labelled half the normal test traffic as attack). Run 3 replaces it with a logistic probe per branch, fit every round on the labelled X0, with its threshold set by a false-positive budget on the X0 normals (`ueft/config.py` `PROBE`, chosen by a pre-registered rule on stream labels only; see `results/PROGRESS.md`).
-**Required input:** the results of run 2: the `ueft-results` dataset, or `ueft_results.zip` uploaded as a dataset, added with *Add Input*. Cell 4 imports from it only what the UEFT changes cannot affect: the initial models (so the five 800-epoch UNSW models are not retrained) and the UNSW A0 runs. The rest of run 2 is kept under `results/previous/run2/` for the record. Without it, cell 4 stops (set `RECOMPUTE_MISSING = True` to recompute everything instead, ~+1 h).
-Rough cost: 41 new runs on GPU T4 x2 with 4 workers, **about 2.4 h in total** (3 of them train new 800-epoch models for the UNSW shift stream and start first), estimated from the measured run-2 per-run times; nothing is cut off, the plan is sized to fit. If a session dies, add the `ueft-results` dataset (it now holds run 3) again and Run All: finished runs are kept.
+**Run 4 (this version): UNSW-NB15 only, same method and code as run 3, more evidence.** Run 3 (probe decision head, threshold set by a false-positive budget on the X0 normals, `ueft/config.py` `PROBE`) beat A0 on every test metric with a far smaller spread over seeds. Run 4 changes **no method setting** (see `results/AUDIT.md`). It adds: (1) seeds 5014-5016 for A0 and every UEFT arm, because with 5 seeds no two-sided Wilcoxon p can fall below 0.0625; (2) the SPEC §2 G7 side note: A0 and A5 with the test file scaled by the train scaler, each run also scoring the same model on the paper's per-split test file.
+**Required input:** the results of run 3: the `ueft-results` dataset (it holds run 3), or run 3's `ueft_results.zip` / `ueft_resume.zip` uploaded as a dataset, added with *Add Input*. Run 3 has the same run id, so cell 4 restores all of it (46 runs, the 5 initial models of seeds 5009-5013, and its plots) and only the new runs execute. Without it, cell 4 stops (set `RECOMPUTE_MISSING = True` to recompute everything instead, ~+2 h).
+Rough cost: 34 new runs on GPU T4 x2 with 4 workers, **about 1.5 h in total** (the 3 new seeds each train an 800-epoch initial model, ~45 min, and start first), estimated from the measured run-3 per-run times; nothing is cut off, the plan is sized to fit. If a session dies, add the `ueft-results` dataset again and Run All: finished runs are kept.
 """)
 
 md("## 1. Settings")
@@ -51,12 +51,13 @@ import os, sys, time, json, shutil, subprocess, glob, zipfile
 
 GIT_URL       = "https://github.com/ShubhamDidharia/AOC-IDS.git"   # used only if no uploaded code dataset is found
 GIT_BRANCH    = "main"
-SEEDS         = [5009, 5010, 5011, 5012, 5013]                      # reporting seeds (SPEC §7.4)
+SEEDS         = [5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016]    # reporting seeds (SPEC §7.4); run 4 adds 5014-5016
+PREV_SEEDS    = [5009, 5010, 5011, 5012, 5013]                      # seeds whose models/results come from run 3
 AUX_SEEDS     = [5009, 5010, 5011]          # shift streams, analyst arm, flip sweep (the ablation uses all SEEDS)
 DEV_SEEDS     = [5009, 5010]                # spec settings next to the recorded deviations
-DATASETS      = ["unsw"]     # run 3: UNSW-NB15 only (user decision); ["nsl", "unsw"] brings NSL-KDD back
-PHASES        = ["core", "ablation", "shift", "analyst", "deviations"]   # run 3 (UNSW A0 imported from run 2); + "grid", "sweep", "baseline" exist
-RECOMPUTE_MISSING = False  # True: run even if run 2's models/A0 results are not attached (recomputes them, ~+1.5 h)
+DATASETS      = ["unsw"]     # UNSW-NB15 only (user decision 2026-12-07); ["nsl", "unsw"] brings NSL-KDD back
+PHASES        = ["core", "ablation", "shift", "analyst", "deviations", "g7"]   # run 4; + "grid", "sweep", "baseline" exist
+RECOMPUTE_MISSING = False  # True: run even if run 3's results are not attached (recomputes them, ~+2 h)
 RUN_ORIGINAL  = {"nsl": True, "unsw": True}   # only used by the optional "baseline" phase
 UNSW_EPOCHS   = 800        # SPEC §2 G9, decided on Kaggle 2026-12-06 (results/unsw_epochs.json); "auto" redoes it
 GRID_LIMIT    = 20_000     # stream rows per §7.3 grid run (0 = full stream, ~5x more grid time)
@@ -64,7 +65,7 @@ INCLUDE_A2    = False      # A2 has the same flags as A3 after the Phase 1 K = 1
 SHIFT_ARMS    = ["A0", "A3", "A4"]
 N_PARALLEL    = max(1, min(4, os.cpu_count() or 2))   # worker processes (Kaggle GPU sessions have 4 vCPUs)
 THREADS       = 1          # BLAS/OpenMP threads per worker
-BUDGET_HOURS  = 11.0       # safety net for Kaggle's 12 h limit only; the run-3 plan finishes by itself in ~2.25 h
+BUDGET_HOURS  = 11.0       # safety net for Kaggle's 12 h limit only; the run-4 plan finishes by itself in ~1.5 h
 HARD_STOP_H   = 11.5
 RUN_TESTS     = True       # pytest -q (about 1-2 min) before the runs
 PUSH_DATASET  = "auto"     # "auto" = <your username>/ueft-results if the Kaggle API secrets are set; "" = no upload
@@ -188,7 +189,7 @@ def _extract_zips():
     return dirs
 
 def resume_from_inputs():
-    # run-2 output -> reuse its models, A0 runs and G9 only; a snapshot of this run -> restore everything
+    # same run id (run 3 / a snapshot of this run) -> restore everything; an older run -> its models, A0 runs, G9 only
     import kaggle_runner as kr
     n = 0
     states = glob.glob("/kaggle/input/**/runner_state.json", recursive=True)
@@ -206,13 +207,13 @@ def resume_from_inputs():
 print("files copied from earlier sessions:", resume_from_inputs() if ON_KAGGLE or os.path.exists(SNAPSHOT) else 0)
 print("result files present:", len(glob.glob("results/*.json")), "| checkpoints:", len(glob.glob("ckpt/*.pt")))
 if not STREAM_LIMIT:
-    need = [f"ckpt/unsw_{s}_e{UNSW_EPOCHS}.pt" for s in SEEDS if "unsw" in DATASETS] +            [f"results/A0_{d}_{s}.json" for d in DATASETS for s in SEEDS]
+    need = [f"ckpt/unsw_{s}_e{UNSW_EPOCHS}.pt" for s in PREV_SEEDS if "unsw" in DATASETS] +            [f"results/{a}_{d}_{s}.json" for d in DATASETS for s in PREV_SEEDS for a in ("A0", "A3", "A5")]
     missing = [f for f in need if not os.path.exists(f)]
     if missing and not RECOMPUTE_MISSING:
-        raise RuntimeError(f"run 3 needs the results of run 2 as input (Add Input -> the ueft-results dataset or "
-                           f"ueft_results.zip uploaded as a dataset). Missing {len(missing)} files, e.g. {missing[:3]}. "
-                           "Or set RECOMPUTE_MISSING = True in cell 1 (~+1.5 h).")
-    print("run-2 inputs found: UNSW initial models and A0 results" if not missing else
+        raise RuntimeError(f"run 4 needs the results of run 3 as input (Add Input -> the ueft-results dataset or "
+                           f"run 3's ueft_results.zip uploaded as a dataset). Missing {len(missing)} files, e.g. {missing[:3]}. "
+                           "Or set RECOMPUTE_MISSING = True in cell 1 (~+2 h).")
+    print("run-3 inputs found: initial models and A0/A3/A5 results of seeds 5009-5013" if not missing else
           f"RECOMPUTE_MISSING: {len(missing)} inputs missing, they are recomputed")
 """)
 
@@ -228,17 +229,18 @@ if RUN_TESTS:
 md(r"""
 ## 6. Run the experiment
 
-Phases (each run = one seed; finished runs are skipped). All phases run on `DATASETS` (run 3: UNSW only).
+Phases (each run = one seed; finished runs are skipped). All phases run on `DATASETS` (UNSW only). Run 4: every run-3 run is restored and skipped; new = seeds 5014-5016 in core/ablation + g7.
 
 | phase | what |
 |---|---|
-| core | A0, A3, A5, `SEEDS` (the headline numbers; A0 imported from run 2) |
+| core | A0, A3, A5, `SEEDS` (the headline numbers). New in run 4: seeds 5014-5016 (A0 trains their initial models, started first) |
 | ablation | A1, A4, A6, all `SEEDS` |
-| shift | S1 benign-mode holdout (service `dns` normals held out of X0, injected in the stream's 2nd half) for A0, A3, A4; `AUX_SEEDS`. A0 trains 3 new initial models here (started first) |
+| shift | S1 benign-mode holdout (service `dns` normals held out of X0, injected in the stream's 2nd half) for A0, A3, A4; `AUX_SEEDS` (restored from run 3) |
 | analyst | A4 + analyst labels (review_budget 0.10) on S1. **Uses labels**, so it is reported separately |
 | deviations | the spec's setting next to recorded deviations, `DEV_SEEDS`: A5 buffer 3·|X0|, A3 single-T calibration |
+| g7 | SPEC §2 G7 side note: A0 and A5 with the test file scaled by the train scaler (tag `trainfit`), all `SEEDS`; each run also scores the same model on the paper's per-split test file. Reuses the per-split initial models |
 
-Not in the run-3 plan: the §7.3 grid (the probe's operating point was chosen locally on stream labels, `tuning/`; the gate keeps the SPEC defaults, which run 2's grid did not beat) and the A0 RandomFlip sweep. Everything is one queue in the order above; runs that train a new initial model start first.
+Not in the run-4 plan: the §7.3 grid (the probe's operating point was chosen locally on stream labels, `tuning/`; the gate keeps the SPEC defaults, which run 2's grid did not beat) and the A0 RandomFlip sweep. Everything is one queue in the order above; runs that train a new initial model start first.
 
 The runner is a separate process (log: `/kaggle/working/runner.log`). This cell starts it, or re-attaches if it is already running, and prints its progress live: one line per run that starts or finishes, plus a heartbeat every 10 minutes. Stopping this cell does **not** stop the runs; run the cell again to watch. Per-run logs: `results/logs_runner/`.
 """)

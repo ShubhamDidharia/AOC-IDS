@@ -91,8 +91,8 @@ def ckpt_path(cfg: Config, seed: int, device) -> Path:
     name = f"{cfg.dataset}_{seed}_e{cfg.epochs}"
     if cfg.percent != 0.8:
         name += f"_p{cfg.percent}"
-    if cfg.scaler != "per_split":
-        name += f"_{cfg.scaler}"
+    # no scaler suffix: per_split and train_fit scale the TRAINING file identically (a MinMaxScaler fit on it), so
+    # X0 and the initial model are the same; only the test file differs (SPEC §2 G7). The G7 side note reuses them.
     if cfg.shift != "none":
         name += f"_{cfg.shift}"
     name += "_cpu" if torch.device(device).type == "cpu" else ""

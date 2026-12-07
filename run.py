@@ -32,7 +32,7 @@ def result_path(cfg, seed) -> Path:
     return Path(cfg.out) / f"{name}.json"
 
 
-def run_one(cfg, data, seed, device, log=print) -> dict:
+def run_one(cfg, data, seed, device, log=print, alt_test=None) -> dict:
     t0 = time.time()
     st = online_phase(cfg, data.x_train, data.y_train, seed, device, log=log,
                       feature_names=data.feature_names, data=data)
@@ -48,6 +48,10 @@ def run_one(cfg, data, seed, device, log=print) -> dict:
         return res
     mm = mode_mask(data.x_test, data.y_test, data.feature_names, cfg.dataset) if cfg.shift == "benign_holdout" else None
     final, _ = final_eval(cfg, st, data.x_test, data.y_test, device, data.test_family, mode_mask=mm)
+    if alt_test is not None:   # SPEC §2 G7 side note: the SAME final model on the test file scaled the paper's way
+        fa, _ = final_eval(cfg, st, alt_test.x_test, alt_test.y_test, device, alt_test.test_family)
+        final["per_split_test"] = {k: fa[k] for k in ("tp", "fp", "tn", "fn", "acc", "prec", "rec", "f1", "fpr", "auroc",
+                                                      "fpr_at_95tpr", "ece") if k in fa}
     final["sec_total"] = time.time() - t0
     final["sec_initial"] = st.sec_initial
     final["ckpt_loaded"] = st.ckpt_loaded
@@ -64,11 +68,12 @@ def main(argv=None):
     cfg = parse_config(argv)
     device = torch.device(f"cuda:{cfg.cuda}" if torch.cuda.is_available() else "cpu")
     data = load_dataset(cfg.dataset, cfg.scaler)
+    alt = load_dataset(cfg.dataset, "per_split") if cfg.scaler != "per_split" and not cfg.stream_only else None
     for seed in cfg.seeds:
         if cfg.skip_existing and result_path(cfg, seed).exists():
             print(f"[seed {seed}] exists, skipped: {result_path(cfg, seed)}")
             continue
-        run_one(cfg, data, seed, device)
+        run_one(cfg, data, seed, device, alt_test=alt)
 
 
 if __name__ == "__main__":

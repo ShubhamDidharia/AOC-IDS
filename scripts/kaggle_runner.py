@@ -3,10 +3,11 @@
 Each job is one `run.py` invocation for ONE seed (or one run of the unmodified `online_training.py`), so work is
 saved run by run and a later session resumes where this one stopped (finished result files are skipped).
 
-Phases, in priority order (any subset), on `Settings.datasets`. Default = the run-3 plan: UNSW-NB15 only (user
-decision 2026-12-07), phases core, ablation, shift, analyst, deviations, ~2.4 h on Kaggle T4 x2 with 4 workers. It
-REUSES run 2: its UNSW A0 results (A0 does not depend on the UEFT changes) and initial checkpoints are imported (see
-`import_results`), so only the UEFT arms and the UNSW shift stream (3 new initial models) are run:
+Phases, in priority order (any subset), on `Settings.datasets`. Default = the run-4 plan: UNSW-NB15 only (user
+decision 2026-12-07), phases core, ablation, shift, analyst, deviations, g7. Run 4 = run 3 (restored from its
+snapshot, same RUN_ID, nothing recomputed) + seeds 5014-5016 for core/ablation (3 new 800-epoch initial models,
+started first) + the G7 side note: 34 new runs, ~1.5 h on Kaggle T4 x2 with 4 workers (measured run-3 times).
+(Run 3 itself reused run 2's UNSW A0 results and initial checkpoints via `import_results`.)
   baseline    (optional, off by default) unmodified online_training.py (NSL, UNSW) and A0 UNSW at every candidate
               initial-epoch setting (SPEC §2 G9). Done once on Kaggle (2026-12-06): G9 -> 800, see results/unsw_epochs.json
   grid        §7.3 grid (scripts/grid.py configs) on tuning seeds 101/102 → winner flags for every later run
@@ -15,6 +16,7 @@ REUSES run 2: its UNSW A0 results (A0 does not depend on the UEFT changes) and i
   shift       S1 benign_holdout (both datasets) and S2 family_holdout (NSL only), `aux_seeds`
   analyst     A4 + review_budget 0.10 on S1 NSL (USES stream labels, reported separately), `aux_seeds`
   deviations  spec setting next to each recorded deviation (NSL), `dev_seeds`
+  g7          SPEC §2 G7 side note: A0, A5 with --scaler train_fit, all `seeds` (also scores per-split, same model)
   sweep       A0 flip_percent sweep (NSL), `aux_seeds`; flip 0.2 is the core A0 run itself
   (grid and sweep are not in the default plan any more: the run-3 head and gate settings were tuned locally on the
    tuning seeds' streams (tuning/, results/PROGRESS.md), and the A0 flip sweep is imported from run 2.)
@@ -59,8 +61,12 @@ PAPER = {"nsl": {"acc": 88.90, "f1": 90.81}, "unsw": {"acc": 89.19, "f1": 90.14}
 UNSW_FLAGS = ["--flip_percent", "0.05", "--sample_interval", "2784"]          # README command (G9)
 FULL_STREAM = {"nsl": 100_779, "unsw": 140_273}                               # rows in the unlabelled stream
 EST_SEC = {"nsl": 480.0, "unsw": 3000.0}        # first guess, seconds per full-stream run (refined as runs finish)
-ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "sweep"]
-DEFAULT_PHASES = ["core", "ablation", "shift", "analyst", "deviations"]   # on Settings.datasets (run 3: UNSW)
+ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "g7", "sweep"]
+DEFAULT_PHASES = ["core", "ablation", "shift", "analyst", "deviations", "g7"]   # on Settings.datasets (UNSW)
+# Run 4 (2026-12-07) extends run 3 with the SAME code for every run-3 job (same RUN_ID: all run-3 results are
+# restored and skipped): 3 more reporting seeds (n = 5 cannot give a two-sided Wilcoxon p below 0.0625) and the
+# SPEC §2 G7 side note (phase g7). Only new jobs run.
+SEEDS_RUN4 = (5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016)
 RUN_ID = "run3-probe"           # results/RUN_ID; results of an earlier run id are imported selectively
 PREVIOUS_DIR = "previous"       # results/previous/<run id>/: earlier run's results, kept for the record
 STATE_FILE = "runner_state.json"
@@ -69,7 +75,7 @@ PID_FILE = "runner.pid"
 
 @dataclass
 class Settings:
-    seeds: list = field(default_factory=lambda: [5009, 5010, 5011, 5012, 5013])
+    seeds: list = field(default_factory=lambda: list(SEEDS_RUN4))
     aux_seeds: list = field(default_factory=lambda: [5009, 5010, 5011])     # shift/analyst/sweep
     ablation_seeds: list | None = None      # None = `seeds` (run 3: all 5 seeds for the ablation arms)
     dev_seeds: list = field(default_factory=lambda: [5009, 5010])           # deviations
@@ -223,6 +229,13 @@ def build_phase(name: str, S: Settings, st: dict) -> list[Job]:
             for seed in S.dev_seeds:
                 J.append(run_job(S, st, name, "A5", ds, seed, tag="m3", extra=("--buffer_mult", "3")))
                 J.append(run_job(S, st, name, "A3", ds, seed, tag="t1", extra=("--calib", "single")))
+    elif name == "g7":
+        # SPEC §2 G7 side note: test file scaled with the TRAIN scaler; each run also scores the same final model on the
+        # per-split test file (final.per_split_test), so the two scalings are compared on identical models.
+        for ds in S.datasets:
+            for seed in S.seeds:
+                J += [run_job(S, st, name, arm, ds, seed, tag="trainfit", extra=("--scaler", "train_fit"))
+                      for arm in ("A0", "A5")]
     elif name == "sweep":
         for ds in S.datasets:
             for seed in S.aux_seeds:

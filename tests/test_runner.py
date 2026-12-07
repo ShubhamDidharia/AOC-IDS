@@ -3,6 +3,8 @@ import sys
 import time
 from pathlib import Path
 
+import torch
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -52,19 +54,32 @@ def test_phase_jobs(tmp_path):
 
 
 def test_default_plan_size():
-    """The default Kaggle plan (run 3, UNSW only) stays ~2.4 h: guard against the job list silently growing back.
-    UNSW A0 core runs are imported from run 2 (skipped as existing), so 41 runs are new; only the 3 S1 A0 runs
-    train new initial models."""
+    """The default Kaggle plan (run 4, UNSW only) stays well under 3 h: guard against the job list silently growing.
+    Run 4 = run 3 restored (same RUN_ID; its 46 result files are skipped as existing) + seeds 5014-5016 for core and
+    ablation + the G7 side note: 34 new runs, of which only the 3 new seeds train new initial models."""
     S = kr.Settings()
     st = {"unsw_epochs": 800, "grid_flags": []}
     assert S.datasets == ["unsw"] and S.n_parallel == 4
-    assert S.phases == ["core", "ablation", "shift", "analyst", "deviations"]
+    assert S.seeds == [5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016] and S.aux_seeds == [5009, 5010, 5011]
+    assert S.phases == ["core", "ablation", "shift", "analyst", "deviations", "g7"]
     jobs = [j for ph in S.phases for j in kr.build_phase(ph, S, st)]
-    assert all(j.ds == "unsw" for j in jobs)
+    assert all(j.ds == "unsw" for j in jobs) and len({j.name for j in jobs}) == len(jobs)
     n = {ph: len(kr.build_phase(ph, S, st)) for ph in S.phases}
-    assert n == {"core": 15, "ablation": 15, "shift": 9, "analyst": 3, "deviations": 4}
-    new = [j for j in jobs if not (j.name.startswith("A0_") and j.phase == "core")]
-    assert len(new) == 41
+    assert n == {"core": 24, "ablation": 24, "shift": 9, "analyst": 3, "deviations": 4, "g7": 16}
+    run3 = [j for j in jobs if j.phase in ("shift", "analyst", "deviations")
+            or (j.phase in ("core", "ablation") and int(j.name.split("_")[2]) <= 5013)]
+    assert len(run3) == 46 and len(jobs) - len(run3) == 34
+    # the G7 side note reuses each seed's per-split initial model (the training file is scaled identically)
+    g7 = kr.build_phase("g7", S, st)
+    core = {j.key: j.ckpt for j in kr.build_phase("core", S, st)}
+    assert all(j.name.endswith("_trainfit") and "--scaler" in j.cmd and core[j.key] == j.ckpt for j in g7)
+
+
+def test_train_fit_scaler_keeps_training_data():
+    """SPEC §2 G7: only the TEST file differs between the scalers, so the initial checkpoint is shared."""
+    from ueft.data import load_dataset
+    a, b = load_dataset("nsl", "per_split"), load_dataset("nsl", "train_fit")
+    assert torch.equal(a.x_train, b.x_train) and not torch.equal(a.x_test, b.x_test)
 
 
 def _dummy(name, key, sec, tmp_path, phase="core"):

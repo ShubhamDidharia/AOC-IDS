@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from aggregate import load, rseries, wilcoxon_p  # noqa: E402
 
 PAPER = {"nsl": {"acc": 88.90, "f1": 90.81, "fpr": 20.7}, "unsw": {"acc": 89.19, "f1": 90.14, "fpr": 11.3}}
+CEILING = {"nsl": {"acc": 91.02, "f1": 92.36}, "unsw": {"acc": 89.67, "f1": 90.12}}   # SPEC §9 fully-labelled offline
 ARMS = [("A0", "AOC-IDS reproduced (A0)"), ("A3", "UEFT-IDS core (A3)"), ("A5", "UEFT-IDS full (A5)")]
 # (key, label, source, lower_is_better)
 METRICS = [("acc", "Accuracy", "final", False), ("prec", "Precision", "final", False), ("rec", "Recall", "final", False),
@@ -125,6 +126,53 @@ def per_seed(G: dict, orig: dict) -> tuple[list[str], list[dict]]:
     return lines, rows
 
 
+def pitman_morgan_p(x, y) -> float:
+    """Two-sided Pitman-Morgan test of equal variances for PAIRED samples (same seeds): corr(x+y, x-y) = 0."""
+    from scipy.stats import t as tdist
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    n = len(x)
+    if n < 4 or np.std(x + y) == 0 or np.std(x - y) == 0:
+        return float("nan")
+    r = float(np.corrcoef(x + y, x - y)[0, 1])
+    tt = r * np.sqrt((n - 2) / max(1e-12, 1 - r * r))
+    return float(2 * tdist.sf(abs(tt), n - 2))
+
+
+def stability(G: dict, ds: str) -> list[str]:
+    """Spread over seeds, A0 vs A5 (paired seeds): SD, worst seed, paired variance test."""
+    a0 = {r["seed"]: r["final"] for r in G.get(("A0", ds, "", "none"), [])}
+    a5 = {r["seed"]: r["final"] for r in G.get(("A5", ds, "", "none"), [])}
+    seeds = sorted(set(a0) & set(a5))
+    if len(seeds) < 3:
+        return []
+    out = ["| metric | A0 SD | A5 SD | SD ratio A0/A5 | A0 worst seed | A5 worst seed | p (Pitman-Morgan, paired) |",
+           "|---|---|---|---|---|---|---|"]
+    for k, lab, lower in (("acc", "Accuracy", False), ("f1", "F1", False), ("fpr", "False-positive rate", True),
+                          ("rec", "Recall", False)):
+        x, y = (np.array([100 * d[s][k] for s in seeds]) for d in (a0, a5))
+        worst = (lambda v: v.max()) if lower else (lambda v: v.min())
+        p = pitman_morgan_p(x, y)
+        out.append(f"| {lab} | {x.std(ddof=1):.2f} | {y.std(ddof=1):.2f} | {x.std(ddof=1) / max(y.std(ddof=1), 1e-9):.1f}× | "
+                   f"{worst(x):.2f} | {worst(y):.2f} | {p:.3f} |" if np.isfinite(p) else "| – |")
+    return out
+
+
+def g7_note(G: dict, ds: str) -> list[str]:
+    """SPEC §2 G7 side note: the same final model scored on the test file scaled per split (paper) vs train-fit."""
+    rows = []
+    for arm in ("A0", "A5"):
+        runs = [r for r in G.get((arm, ds, "trainfit", "none"), []) if "per_split_test" in r["final"]]
+        if not runs:
+            continue
+        for k, lab in (("acc", "accuracy"), ("f1", "F1"), ("fpr", "FPR"), ("rec", "recall"), ("auroc", "AUROC")):
+            ps, tf = [r["final"]["per_split_test"].get(k) for r in runs], [r["final"].get(k) for r in runs]
+            rows.append(f"| {arm} | {lab} | {len(runs)} | {fmt(ps)} | {fmt(tf)} |")
+    if not rows:
+        return []
+    return ["| arm | metric | n | test scaled per split (paper, SPEC default) | test scaled with the train scaler |",
+            "|---|---|---|---|---|"] + rows
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default="results")
@@ -138,7 +186,8 @@ def main(argv=None):
     md = [f"# Headline: original AOC-IDS vs UEFT-IDS — {kind}", "",
           "Test set, evaluated once after the stream; mean ± SD over seeds; all values in % except minutes. "
           "Paper FPR is the SPEC §9 estimate (the paper reports accuracy and F1). Δ is paired over seeds; "
-          "✓ marks a change in the better direction (no significance implied; n = 5 gives little power).", ""]
+          "✓ marks a change in the better direction (no significance implied: with n seeds the smallest possible "
+          "two-sided Wilcoxon p is 2/2^n, 0.0625 for n = 5, 0.0078 for n = 8).", ""]
     all_csv, notes = [], []
     summ = []
     for ds in ("nsl", "unsw"):
@@ -162,6 +211,21 @@ def main(argv=None):
         if lines:
             md += [f"## {'NSL-KDD' if ds == 'nsl' else 'UNSW-NB15'}", ""] + lines + [""]
             all_csv += rows
+            a5 = G.get(("A5", ds, "", "none"), [])
+            over = [k for k in ("acc", "f1") if a5 and 100 * np.mean([r["final"][k] for r in a5]) > CEILING[ds][k]]
+            if over:
+                md += [f"**SPEC §9 check:** A5 mean {' and '.join(over)} exceed the paper's fully-labelled offline "
+                       f"ceiling ({CEILING[ds]['acc']:.2f} / {CEILING[ds]['f1']:.2f}). Leakage audit: `results/AUDIT.md`.", ""]
+            st_lines = stability(G, ds)
+            if st_lines:
+                md += [f"### Stability over seeds ({ds.upper()}, A0 vs A5, same seeds)", "",
+                       "Same initial model per seed in both arms, so the variance test is paired (Pitman-Morgan).", ""]                     + st_lines + [""]
+            gl = g7_note(G, ds)
+            if gl:
+                md += [f"### Side note: test-file scaling (SPEC §2 G7, {ds.upper()})", "",
+                       "The paper's code scales the test file with its own MinMaxScaler. Runs tagged `trainfit` score "
+                       "the same final model on both versions of the test file; the headline numbers above use the "
+                       "paper's scaling. Reported only as a side note (SPEC §2 G7).", ""] + gl + [""]
     lines, seed_rows = per_seed(G, orig)
     md += ["## Per seed: unmodified original code vs reproduction (A0) vs UEFT-IDS full (A5)", "",
            "`identical` = same test confusion counts. Small differences on GPU can come from non-deterministic "
