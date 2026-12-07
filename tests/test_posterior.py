@@ -140,3 +140,16 @@ def test_probe_target_recall_and_logging():
     assert m1["en"] is m0["en"]                                   # warm start: same estimator object
     lf = loggable_fits(f1)
     assert "w" not in lf["en"] and "c" not in lf["en"] and lf["en"]["kind"] == "probe"
+
+
+def test_probe_threshold_on_separate_rows():
+    """--probe_data pool: the probe may be fit on X0 + pseudo-labels, but the FPR budget is set on X0's TRUE normals."""
+    from ueft.head import branch_logit, fit_probe
+    rng = np.random.default_rng(4)
+    n, d = 3000, 8
+    y = (rng.random(n) < 0.4).astype(int)
+    v = {b: l2n(rng.normal(size=(n, d)) + np.outer(y, np.ones(d)) * 0.7) for b in ("en", "de")}
+    vt = {b: x[:1000] for b, x in v.items()}
+    fits, _ = fit_probe(v, y, target_fpr=0.02, thr=(vt, y[:1000]))
+    z = (branch_logit(None, vt["en"], fits["en"]) + branch_logit(None, vt["de"], fits["de"])) / 2
+    assert abs((z[y[:1000] == 0] > 0).mean() - 0.02) < 0.004 and abs(fits["en"]["x0_fpr"] - 0.02) < 0.004

@@ -143,8 +143,13 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
     st.v_x0n_en = v_anchor["en"][:len(x0n)]
     moved = st.protos.update(v_anchor)
     if cfg.decision == "probe":   # DEVIATION (run 3): logistic probe per branch on X0 (true labels), see head.py
-        fits, st.probe_models = fit_probe(embed(model, st.x0), st.y0, cfg.target_recall, st.probe_models,
-                                            target_fpr=cfg.target_fpr)
+        v_x0 = embed(model, st.x0)
+        if cfg.probe_data == "pool" and len(st.x_pool) > len(st.x0):   # DEVIATION (run 5): trusted pseudo-labels
+            fits, st.probe_models = fit_probe(embed(model, st.x_pool), st.y_pool, cfg.target_recall, st.probe_models,
+                                                target_fpr=cfg.target_fpr, thr=(v_x0, st.y0))
+        else:
+            fits, st.probe_models = fit_probe(v_x0, st.y0, cfg.target_recall, st.probe_models,
+                                                target_fpr=cfg.target_fpr)
     else:
         fits = fit_posterior(st.protos, model, st.x_pool, st.y_det, fix_pi=cfg.fix_pi, tied=cfg.head_var == "tied")
     out = apply_posterior(st.protos, fits, model, x)

@@ -35,7 +35,10 @@ INK, INK2, GRID = "#191919", "#666666", "#e5e5e5"
 
 
 # ---------------------------------------------------------------- loading
-def load(results: str, smoke: str, filt: str = "") -> dict:
+def load(results: str, smoke: str, filt: str = "", protocol: str = "primary") -> dict:
+    """protocol 'primary': each run's own test evaluation (run 5: test file scaled with the TRAIN scaler).
+    protocol 'per_split': the paper's test scaling (a MinMaxScaler fit on the test file itself, SPEC §2 G7):
+    final.per_split_test where present (same final model), else the run's own final if it was scored that way."""
     groups = defaultdict(list)
     for p in sorted(Path(results).glob("*.json")):
         if (smoke and not p.stem.endswith(smoke)) or (not smoke and "_smoke" in p.name) or filt not in p.name:
@@ -44,9 +47,17 @@ def load(results: str, smoke: str, filt: str = "") -> dict:
         if not isinstance(r, dict) or "config" not in r or "final" not in r:
             continue                                                    # not a run file (e.g. unsw_epochs.json)
         c, f = r["config"], r["final"]
+        if protocol == "per_split":
+            if "per_split_test" in f:
+                f = {**{k: v for k, v in f.items() if k not in ("per_family_recall", "mode_fpr", "mode_n")},
+                     **f["per_split_test"]}
+            elif c.get("scaler", "per_split") != "per_split":
+                continue
+        if "tp" not in f:
+            continue                                                    # stream-only run
         f = {**f, **from_counts(f["tp"], f["fp"], f["tn"], f["fn"])}
         groups[(c["arm"], c["dataset"], c.get("tag", ""), c.get("shift", "none"))].append(
-            {"seed": c["seed"], "final": f, "rounds": r["rounds"], "config": c})
+            {"seed": c["seed"], "final": f, "rounds": r["rounds"], "config": c, "raw_final": r["final"]})
     return groups
 
 
@@ -218,13 +229,26 @@ def shift_tables(G) -> list[str]:
             n, a = rseries(r, "tag_n"), rseries(r, "tag_pred_attack")
             m = np.nan_to_num(n) > 0
             post.append(float(np.nansum(a[m] * n[m]) / np.nansum(n[m])) if m.any() else np.nan)   # a = fraction
-        test = ([r["final"].get("mode_fpr") for r in runs] if shift == "benign_holdout"
-                else [(r["final"].get("per_family_recall") or {}).get("R2L") for r in runs])
+        if shift == "benign_holdout":
+            ps = [ps_final(r) for r in runs]
+            tf = [r["raw_final"] if r["config"].get("scaler", "per_split") == "train_fit" else None for r in runs]
+            test_ps, test_tf = [f and f.get("mode_fpr") for f in ps], [f and f.get("mode_fpr") for f in tf]
+        else:
+            test_ps = [(r["final"].get("per_family_recall") or {}).get("R2L") for r in runs]
+            test_tf = []
         what = "mode FPR" if shift == "benign_holdout" else "R2L recall"
-        rows.append([arm, ds, shift, tag or "", str(len(runs)), what, ms(post), ms(test),
-                     ms([r["final"]["f1"] for r in runs]), ms([r["final"]["fpr"] for r in runs])])
+        rows.append([arm, ds, shift, tag or "", str(len(runs)), what, ms(post), ms(test_ps), ms(test_tf),
+                     ms([f and f.get("fpr") for f in (ps_final(r) for r in runs)])])
     return out + table(["arm", "dataset", "shift", "tag", "n", "measure", "stream after injection",
-                        "test", "test F1", "test FPR"], rows)
+                        "test (paper scaling)", "test (train-fit scaling)", "test FPR (paper scaling)"], rows)
+
+
+def ps_final(r) -> dict | None:
+    """The run's test metrics under the paper's per-file test scaling (None if it was not scored that way)."""
+    f = r["raw_final"]
+    if "per_split_test" in f:
+        return f["per_split_test"]
+    return f if r["config"].get("scaler", "per_split") == "per_split" else None
 
 
 def other_tables(G) -> list[str]:
@@ -235,7 +259,9 @@ def other_tables(G) -> list[str]:
         rows.append([arm, ds, tag, str(len(runs))] + [ms([r["final"].get(c) for r in runs]) for c in ("acc", "f1", "fpr", "ece")])
     if not rows:
         return []
-    return ["", "## 7. Other tagged runs (reproduction epochs, flip sweep, deviations)", ""] + \
+    return ["", "## 7. Other tagged runs (reproduction epochs, flip sweep, deviations)", "",
+            "Tags `fpr0.01` / `fpr0.02`: A5 at a larger X0 false-positive budget (operating-point trade-off, run 5); "
+            "the untagged A5 uses 0.005, chosen by the pre-registered stream rule.", ""] + \
         table(["arm", "dataset", "tag", "n", "acc", "F1", "FPR", "ECE"], rows)
 
 
@@ -307,9 +333,23 @@ def make_plots(G, outdir: Path) -> list[str]:
             v = [np.array([r["final"]["fpr"] for r in static(a, ds)]) * 100 for a in arms]
             m = [x.mean() for x in v]
             sd = [x.std(ddof=1) if len(x) > 1 else 0 for x in v]
-            ax.bar(range(len(arms)), m, yerr=sd, color=COLOR["A0"], width=0.6, capsize=4,
-                   error_kw={"ecolor": INK2, "lw": 1})
-            ax.set_xticks(range(len(arms)), [f"{a}\n{v:.1f}" for a, v in zip(arms, m)])
+            both = all(r["config"].get("scaler") == "train_fit" and "per_split_test" in r["raw_final"]
+                       for a in arms for r in static(a, ds))
+            if both:   # run 5: the same final models under both test scalings, side by side
+                vp = [np.array([r["raw_final"]["per_split_test"]["fpr"] for r in static(a, ds)]) * 100 for a in arms]
+                mp, sdp = [x.mean() for x in vp], [x.std(ddof=1) if len(x) > 1 else 0 for x in vp]
+                xs = np.arange(len(arms))
+                ax.bar(xs - 0.2, mp, yerr=sdp, color="#9cc3f0", width=0.38, capsize=3,
+                       error_kw={"ecolor": INK2, "lw": 1}, label="paper scaling (test file scaled on its own)")
+                ax.bar(xs + 0.2, m, yerr=sd, color=COLOR["A0"], width=0.38, capsize=3,
+                       error_kw={"ecolor": INK2, "lw": 1}, label="train-fit scaling")
+                ax.set_xticks(xs, [f"{a}\n{u:.1f} | {w:.1f}" for a, u, w in zip(arms, mp, m)])
+                ax.legend(frameon=False, fontsize=8, labelcolor=INK, loc="upper center", bbox_to_anchor=(0.5, -0.16),
+                          ncol=2)
+            else:
+                ax.bar(range(len(arms)), m, yerr=sd, color=COLOR["A0"], width=0.6, capsize=4,
+                       error_kw={"ecolor": INK2, "lw": 1})
+                ax.set_xticks(range(len(arms)), [f"{a}\n{v:.1f}" for a, v in zip(arms, m)])
             yt = ax.get_yaxis_transform()
             ax.axhline(PAPER[ds]["fpr"], color=INK, ls="--", lw=1)
             ax.text(1.01, PAPER[ds]["fpr"], f"paper {PAPER[ds]['fpr']}", transform=yt, va="center", fontsize=8, color=INK2)
@@ -432,9 +472,27 @@ def main():
 
     G = load(a.results, a.smoke, a.filter)
     kind = f"reduced dev runs ({a.smoke.strip('_')})" if a.smoke else "full runs"
+    trainfit = any(r["config"].get("scaler") == "train_fit" for v in G.values() for r in v)
     lines = [f"# UEFT-IDS results — {kind}", "", f"Source: `{a.results}/*.json`, {sum(map(len, G.values()))} runs. "
              "Test set evaluated once per run, after the stream (§0.4).", ""]
+    if trainfit:
+        lines += ["**Test-file scaling.** Sections 1–7 score the test file with the scaler fit on the TRAINING file "
+                  "(standard practice; the training data and the whole online phase are unchanged). Section 8 scores the "
+                  "same final models on the test file scaled by its own MinMaxScaler, as the AOC-IDS code does "
+                  "(SPEC §2 G7) — use section 8 to compare with the paper.", ""]
     lines += main_tables(G) + paired_tables(G) + criteria_table(G) + shift_tables(G) + other_tables(G)
+    if trainfit:
+        Gp = {k: v for k, v in load(a.results, a.smoke, a.filter, protocol="per_split").items() if k[3] == "none"}
+        mt, s3 = main_tables(Gp), "## 3. Stream: pseudo-label quality, triage, cost"
+        sec = mt[:mt.index(s3) - 1] if s3 in mt else mt
+        lines += ["", "# 8. Paper protocol: test file scaled per file (SPEC §2 G7), same final models", ""]
+        lines += [x.replace("## 1. Test set, end of stream (static streams)", "## 8a. Test set (paper scaling)")
+                  for x in sec]
+        lines += [x.replace("## 4. Paired comparisons over seeds (§7.4)", "## 8b. Paired comparisons (paper scaling)")
+                  .replace("## 5. Success criteria (§9)", "## 8c. Success criteria (§9, paper scaling)")
+                  for x in paired_tables(Gp) + criteria_table(Gp)]
+        lines += [x.replace("## 7. Other tagged runs (reproduction epochs, flip sweep, deviations)",
+                            "## 8d. Other tagged runs (paper scaling)") for x in other_tables(Gp)]
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")

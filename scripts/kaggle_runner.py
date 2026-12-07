@@ -3,17 +3,19 @@
 Each job is one `run.py` invocation for ONE seed (or one run of the unmodified `online_training.py`), so work is
 saved run by run and a later session resumes where this one stopped (finished result files are skipped).
 
-Phases, in priority order (any subset), on `Settings.datasets`. Default = the run-4 plan: UNSW-NB15 only (user
-decision 2026-12-07), phases core, ablation, shift, analyst, deviations, g7. Run 4 = run 3 (restored from its
-snapshot, same RUN_ID, nothing recomputed) + seeds 5014-5016 for core/ablation (3 new 800-epoch initial models,
-started first) + the G7 side note: 34 new runs, ~1.5 h on Kaggle T4 x2 with 4 workers (measured run-3 times).
-(Run 3 itself reused run 2's UNSW A0 results and initial checkpoints via `import_results`.)
+Phases, in priority order (any subset), on `Settings.datasets`. Default = the run-5 plan: UNSW-NB15 only (user
+decision 2026-12-07), phases core, ablation (A1, A4, A6), shift (A3, A4), operating (A5 at two other FPR budgets). Every run uses `Settings.scaler` = train_fit and
+ALSO scores the same final model on the paper's per-file-scaled test file (final.per_split_test), so both test
+protocols come from one run. Run 5 reuses run 4's initial checkpoints (all 8 seeds + S1) and its S1 A0 runs (S1 is
+judged on the stream); everything else is recomputed (new RUN_ID). Run 4's analyst / deviation runs stay under
+results/previous/ for the record. Estimated ~2.2 h runner time on Kaggle T4 x2 with 4 workers (results/REPRO.md).
   baseline    (optional, off by default) unmodified online_training.py (NSL, UNSW) and A0 UNSW at every candidate
               initial-epoch setting (SPEC §2 G9). Done once on Kaggle (2026-12-06): G9 -> 800, see results/unsw_epochs.json
   grid        §7.3 grid (scripts/grid.py configs) on tuning seeds 101/102 → winner flags for every later run
   core        A0, A3, A5, both datasets, all `seeds` (the headline numbers)
   ablation    A1, A4, A6 on NSL and `ablation_unsw_arms` on UNSW, `ablation_seeds` (default: all `seeds`)
   shift       S1 benign_holdout (both datasets) and S2 family_holdout (NSL only), `aux_seeds`
+  operating   A5 at X0 FPR budgets `operating_fprs` (0.01, 0.02), all `seeds`: operating-point trade-off (run 5)
   analyst     A4 + review_budget 0.10 on S1 NSL (USES stream labels, reported separately), `aux_seeds`
   deviations  spec setting next to each recorded deviation (NSL), `dev_seeds`
   g7          SPEC §2 G7 side note: A0, A5 with --scaler train_fit, all `seeds` (also scores per-split, same model)
@@ -61,13 +63,12 @@ PAPER = {"nsl": {"acc": 88.90, "f1": 90.81}, "unsw": {"acc": 89.19, "f1": 90.14}
 UNSW_FLAGS = ["--flip_percent", "0.05", "--sample_interval", "2784"]          # README command (G9)
 FULL_STREAM = {"nsl": 100_779, "unsw": 140_273}                               # rows in the unlabelled stream
 EST_SEC = {"nsl": 480.0, "unsw": 3000.0}        # first guess, seconds per full-stream run (refined as runs finish)
-ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "analyst", "deviations", "g7", "sweep"]
-DEFAULT_PHASES = ["core", "ablation", "shift", "analyst", "deviations", "g7"]   # on Settings.datasets (UNSW)
-# Run 4 (2026-12-07) extends run 3 with the SAME code for every run-3 job (same RUN_ID: all run-3 results are
-# restored and skipped): 3 more reporting seeds (n = 5 cannot give a two-sided Wilcoxon p below 0.0625) and the
-# SPEC §2 G7 side note (phase g7). Only new jobs run.
+ALL_PHASES = ["baseline", "grid", "core", "ablation", "shift", "operating", "analyst", "deviations", "g7", "sweep"]
+DEFAULT_PHASES = ["core", "ablation", "shift", "operating"]   # on Settings.datasets (UNSW); run 5
+# Run 4 (2026-12-07) added 3 reporting seeds (n = 5 cannot give a two-sided Wilcoxon p below 0.0625). Run 5 keeps
+# the 8 seeds; its initial models are run 4's (import_results).
 SEEDS_RUN4 = (5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016)
-RUN_ID = "run3-probe"           # results/RUN_ID; results of an earlier run id are imported selectively
+RUN_ID = "run5-trainfit"        # results/RUN_ID; results of an earlier run id are imported selectively
 PREVIOUS_DIR = "previous"       # results/previous/<run id>/: earlier run's results, kept for the record
 STATE_FILE = "runner_state.json"
 PID_FILE = "runner.pid"
@@ -88,7 +89,9 @@ class Settings:
     include_a2: bool = False
     datasets: list = field(default_factory=lambda: ["unsw"])   # run 3: UNSW-NB15 only (user decision 2026-12-07)
     ablation_unsw_arms: tuple = ("A1", "A4", "A6")
-    shift_arms: tuple = ("A0", "A3", "A4")  # UNSW S1: A0 trains 3 new 800-epoch initial models (started first)
+    shift_arms: tuple = ("A3", "A4")        # run 5: S1 A0 runs are reused from run 4 (import_results)
+    scaler: str = "train_fit"               # run 5: test file scaled with the TRAIN scaler (+ per-file score too)
+    operating_fprs: tuple = ("0.01", "0.02")  # run 5 sensitivity: A5 at other X0 FPR budgets (headline stays 0.005)
     sweep_flips: tuple = ("0", "0.1", "0.3")
     n_parallel: int = 4
     threads: int = 1
@@ -142,6 +145,8 @@ def run_job(S: Settings, st: dict, phase: str, arm: str, ds: str, seed: int, *, 
     if limit:
         args += ["--stream_limit", str(limit)]
     args += ["--out", str(_abs(out or S.out))]
+    if S.scaler != "per_split" and phase != "grid":
+        args += ["--scaler", S.scaler]
     if use_grid:
         args += list(st.get("grid_flags", []))
     args += list(extra)                                 # after the grid flags: explicit settings win
@@ -219,6 +224,13 @@ def build_phase(name: str, S: Settings, st: dict) -> list[Job]:
         for ds in S.datasets:
             for seed in S.aux_seeds:
                 J += [run_job(S, st, name, arm, ds, seed, shift=sh) for arm in S.shift_arms for sh in shifts[ds]]
+    elif name == "operating":
+        # operating-point sensitivity (run 5): the pre-registered stream rule chose target_fpr 0.005 (PROGRESS.md);
+        # A5 at the next budgets of the same stream table is reported as a trade-off, never as the headline
+        for ds in S.datasets:
+            for seed in S.seeds:
+                J += [run_job(S, st, name, "A5", ds, seed, tag=f"fpr{f}", extra=("--target_fpr", f))
+                      for f in S.operating_fprs]
     elif name == "analyst":
         for ds in S.datasets:
             for seed in S.aux_seeds:
@@ -354,12 +366,14 @@ def _copy_missing(src: Path, dst: Path) -> int:
     return 1
 
 
-def import_results(src: Path, root: Path | None = None, out: str = "results", datasets=("unsw",)) -> dict:
+def import_results(src: Path, root: Path | None = None, out: str = "results", datasets=("unsw",),
+                   scaler: str = "train_fit") -> dict:
     """Bring a snapshot / earlier output (a folder holding results/ and ckpt/) into this checkout.
 
-    Same RUN_ID (a crash of this run): everything is restored. Earlier run: initial checkpoints, the A0 runs, the
-    unmodified-script runs and the G9 choice are reused (none of them depends on the UEFT changes); the rest of its
-    results is kept under results/previous/<its run id>/ for the record and never mixed into this run's tables.
+    Same RUN_ID (a crash of this run): everything is restored. Earlier run: initial checkpoints, the unmodified-script
+    runs, the G9 choice and the A0 runs are reused (none depends on the UEFT changes) - static-stream A0 runs only if
+    they were scored with the same `scaler` (run 5 rescored A0 with train_fit); S1 shift A0 runs always (S1 is judged
+    on the stream). The rest is kept under results/previous/<its run id>/ for the record, never mixed into tables.
     """
     root = Path(root or ROOT)
     src = Path(src)
@@ -381,11 +395,20 @@ def import_results(src: Path, root: Path | None = None, out: str = "results", da
         if rel.parts[0] == PREVIOUS_DIR:
             continue
         n["previous"] += _copy_missing(f, dres / PREVIOUS_DIR / rid / rel)
-        reuse = (len(rel.parts) == 1 and rel.suffix == ".json" and rel.name.split("_")[:1] == ["A0"]
-                 and rel.name.split("_")[1] in datasets) or rel.name == "unsw_epochs.json"             or (rel.parts[0] == "original" and any(f"_{d}" in rel.name for d in datasets))
+        reuse = rel.name == "unsw_epochs.json" or (rel.parts[0] == "original" and any(f"_{d}" in rel.name for d in datasets))
+        if (len(rel.parts) == 1 and rel.suffix == ".json" and rel.name.split("_")[:1] == ["A0"]
+                and rel.name.split("_")[1] in datasets):
+            reuse = "_holdout" in rel.name or _scaler_of(f) == scaler
         if reuse:
             n["results"] += _copy_missing(f, dres / rel)
     return n
+
+
+def _scaler_of(f: Path) -> str:
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))["config"].get("scaler", "per_split")
+    except Exception:
+        return "?"
 
 
 # ---------------------------------------------------------------------------------------------- scheduler

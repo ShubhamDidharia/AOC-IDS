@@ -191,13 +191,15 @@ def fit_posterior(protos, model, x_train, y_train, fix_pi: float | None = None, 
 
 # ============================== probe decision (run 3) ==========================================
 def fit_probe(v0: dict, y0, target_recall: float = 0.0, models: dict | None = None, C: float = 1.0,
-              max_iter: int = 300, target_fpr: float = 0.0) -> tuple[dict, dict]:
+              max_iter: int = 300, target_fpr: float = 0.0, thr: tuple | None = None) -> tuple[dict, dict]:
     """Per-branch logistic probe on X0 embeddings (true labels). `models` (previous round) warm-starts lbfgs.
 
     Returns (fits, models). fits[b] = {"kind": "probe", "w", "c", "offset", ...}: logit_b(v) = v @ w + c, where
     c already includes -offset. Threshold: target_fpr > 0 -> offset = (1 - target_fpr) quantile of the fused X0
     NORMAL logits (FPR budget on X0); else target_recall > 0 -> offset = (1 - target_recall) quantile of the fused
     X0 attack logits; else 0 (the probe's own p > 0.5).
+    thr = (v_thr, y_thr): set the threshold on these rows instead of the fit rows (--probe_data pool: the probe is fit
+    on X0 + Accept-tier pseudo-labels, the FPR budget is still taken on X0's TRUE normals).
     """
     from sklearn.linear_model import LogisticRegression
 
@@ -211,6 +213,8 @@ def fit_probe(v0: dict, y0, target_recall: float = 0.0, models: dict | None = No
         m.fit(v0[b], y0)
         models[b] = m
         raw[b] = (m.coef_[0].astype(np.float64), float(m.intercept_[0]))
+    if thr is not None:
+        v0, y0 = thr[0], np.asarray(thr[1].detach().cpu().numpy() if torch.is_tensor(thr[1]) else thr[1]).astype(int).ravel()
     z0 = sum(v0[b] @ raw[b][0] + raw[b][1] for b in ("en", "de")) / 2.0
     if target_fpr and (y0 == 0).any():
         offset = float(np.quantile(z0[y0 == 0], 1.0 - target_fpr))

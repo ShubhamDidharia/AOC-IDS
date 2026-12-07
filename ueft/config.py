@@ -33,6 +33,7 @@ class Config:
                                     # 2026-12-07): logistic probe per branch on X0, see ueft/head.py
     target_recall: float = 0.0      # probe only: X0 attack recall at the threshold (0 = probe's p > 0.5)
     target_fpr: float = 0.0         # probe only: FPR on the X0 normals at the threshold (> 0 overrides target_recall)
+    probe_data: str = "x0"          # probe fit rows: x0 (run 3) | pool = X0 + Accept-tier pseudo-labels (DEVIATION run 5)
     triage: bool = False            # SPEC §4.4 C4 (forces flip_percent = 0)
     tau_acc: float = 0.5            # ✱ SPEC §4.4 / §7.3 grid
     conf_hi_a: float = 0.6          # ✱ SPEC §4.4 / §7.3 grid
@@ -137,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--decision", choices=["mixture", "probe"], default=None)
     p.add_argument("--target_recall", type=float, default=None)
     p.add_argument("--target_fpr", type=float, default=None)
+    p.add_argument("--probe_data", choices=["x0", "pool"], default=None)
     p.add_argument("--triage", action="store_const", const=True, default=None)
     p.add_argument("--tau_acc", type=float, default=None)
     p.add_argument("--conf_hi_a", type=float, default=None)

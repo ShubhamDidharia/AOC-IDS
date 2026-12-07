@@ -50,29 +50,26 @@ def test_phase_jobs(tmp_path):
     m3 = next(j for j in dev if j.name.endswith("_m3"))
     assert m3.cmd.index("--buffer_mult") > m3.cmd.index("--tau_acc=0.4")                    # explicit flag wins
     # S1 + S2 on NSL, S1 only on UNSW
-    assert len(kr.build_phase("shift", S, st)) == 3 * 3 * 2 + 3 * 3
+    assert len(kr.build_phase("shift", S, st)) == 3 * 2 * 2 + 3 * 2          # default shift_arms: A3, A4
 
 
 def test_default_plan_size():
-    """The default Kaggle plan (run 4, UNSW only) stays well under 3 h: guard against the job list silently growing.
-    Run 4 = run 3 restored (same RUN_ID; its 46 result files are skipped as existing) + seeds 5014-5016 for core and
-    ablation + the G7 side note: 34 new runs, of which only the 3 new seeds train new initial models."""
+    """The default Kaggle plan (run 5, UNSW only) stays under 3 h: guard against the job list silently growing.
+    Run 5 = A0/A3/A5 and A1/A4/A6 x 8 seeds, S1 A3/A4 x 3 seeds, A5 at 2 other FPR budgets x 8 seeds; every initial model comes from run 4, so no job trains
+    an 800-epoch model (A0 with a restored model is ~10 min, not ~53)."""
     S = kr.Settings()
     st = {"unsw_epochs": 800, "grid_flags": []}
-    assert S.datasets == ["unsw"] and S.n_parallel == 4
+    assert S.datasets == ["unsw"] and S.n_parallel == 4 and S.scaler == "train_fit"
     assert S.seeds == [5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016] and S.aux_seeds == [5009, 5010, 5011]
-    assert S.phases == ["core", "ablation", "shift", "analyst", "deviations", "g7"]
+    assert S.phases == ["core", "ablation", "shift", "operating"]
     jobs = [j for ph in S.phases for j in kr.build_phase(ph, S, st)]
     assert all(j.ds == "unsw" for j in jobs) and len({j.name for j in jobs}) == len(jobs)
     n = {ph: len(kr.build_phase(ph, S, st)) for ph in S.phases}
-    assert n == {"core": 24, "ablation": 24, "shift": 9, "analyst": 3, "deviations": 4, "g7": 16}
-    run3 = [j for j in jobs if j.phase in ("shift", "analyst", "deviations")
-            or (j.phase in ("core", "ablation") and int(j.name.split("_")[2]) <= 5013)]
-    assert len(run3) == 46 and len(jobs) - len(run3) == 34
-    # the G7 side note reuses each seed's per-split initial model (the training file is scaled identically)
-    g7 = kr.build_phase("g7", S, st)
+    assert n == {"core": 24, "ablation": 24, "shift": 6, "operating": 16}
+    # every run is scored with the train-fit test scaling (and also per file, in run.py); initial models shared
+    assert all(j.cmd[j.cmd.index("--scaler") + 1] == "train_fit" for j in jobs)
     core = {j.key: j.ckpt for j in kr.build_phase("core", S, st)}
-    assert all(j.name.endswith("_trainfit") and "--scaler" in j.cmd and core[j.key] == j.ckpt for j in g7)
+    assert all(core[j.key] == j.ckpt for j in kr.build_phase("ablation", S, st))
 
 
 def test_train_fit_scaler_keeps_training_data():
@@ -153,13 +150,17 @@ def test_import_results(tmp_path):
     (src / "ckpt").mkdir()
     for f in ("A0_nsl_5009.json", "A0_unsw_5009.json", "A0_nsl_5009_flip0.json", "A3_nsl_5009.json",
               "unsw_epochs.json", "grid/winner.json"):
-        (src / "results" / f).write_text("{}")
+        (src / "results" / f).write_text('{"config": {"scaler": "train_fit"}}')
+    # run 5: an A0 scored with the paper's test scaling only is NOT reused (rescored), its S1 run is
+    (src / "results" / "A0_unsw_5010.json").write_text('{"config": {"scaler": "per_split"}}')
+    (src / "results" / "A0_unsw_5010_benign_holdout.json").write_text('{"config": {"scaler": "per_split"}}')
     (src / "ckpt" / "unsw_5009_e800.pt").write_bytes(b"x")
     root = tmp_path / "repo"
     n = kr.import_results(src, root)
     res = root / "results"
     assert n["run_id"] == "run2" and n["ckpt"] == 1 and (root / "ckpt" / "unsw_5009_e800.pt").exists()
     assert (res / "A0_unsw_5009.json").exists()                          # default datasets: UNSW only
+    assert not (res / "A0_unsw_5010.json").exists() and (res / "A0_unsw_5010_benign_holdout.json").exists()
     assert not (res / "A0_nsl_5009.json").exists() and (res / "previous" / "run2" / "A0_nsl_5009.json").exists()
     kr.import_results(src, root, datasets=("nsl", "unsw"))
     assert (res / "A0_nsl_5009.json").exists() and (res / "A0_nsl_5009_flip0.json").exists()

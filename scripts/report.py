@@ -72,20 +72,22 @@ def load_original(results: Path) -> dict:
     return out
 
 
-def headline(G: dict, orig: dict, ds: str, n_note: list) -> tuple[list[str], list[dict]]:
+def headline(G: dict, orig: dict, ds: str, n_note: list | None, paper: bool = True,
+             protocol: str = "") -> tuple[list[str], list[dict]]:
     runs = {a: G.get((a, ds, "", "none"), []) for a, _ in ARMS}
     if not any(runs.values()) and ds not in orig:
         return [], []
-    for a, _ in ARMS:
-        n_note.append(f"{ds.upper()} {a}: n = {len(runs[a])}")
+    if n_note is not None:
+        for a, _ in ARMS:
+            n_note.append(f"{ds.upper()} {a}: n = {len(runs[a])}")
     o = orig.get(ds, {})          # the unmodified-script column is shown only if that run exists
-    hdr = ["Metric (%, test set)", "AOC-IDS paper"] + (["AOC-IDS original code"] if o else []) + \
+    hdr = ["Metric (%, test set)"] + (["AOC-IDS paper"] if paper else []) + (["AOC-IDS original code"] if o else []) + \
           [lab for _, lab in ARMS] + ["Δ A5 − A0 (pp)", "p (Wilcoxon)"]
     lines = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
     csv_rows = []
     for key, label, src, lower in METRICS:
-        paper = PAPER[ds].get(key)
-        pcell = "–" if paper is None else (f"≈ {paper:.1f}" if key == "fpr" else f"{paper:.2f}")
+        pv = PAPER[ds].get(key)
+        pcell = "–" if pv is None else (f"≈ {pv:.1f}" if key == "fpr" else f"{pv:.2f}")
         ocell = fmt([row[key] for row in o.values()]) if key in COUNT_METRICS and o else "–"
         cells = [fmt([value(r, key) for r in runs[a]]) for a, _ in ARMS]
         a0 = {r["seed"]: value(r, key) for r in runs["A0"]}
@@ -95,9 +97,10 @@ def headline(G: dict, orig: dict, ds: str, n_note: list) -> tuple[list[str], lis
         dcell = f"{d.mean():+.2f}" + (" ✓" if len(d) and ((d.mean() < 0) == lower) and abs(d.mean()) > 0 else "") \
             if len(d) else "–"
         p = wilcoxon_p(d) if len(d) else np.nan
-        lines.append(f"| {label} | {pcell} | " + (f"{ocell} | " if o else "") + " | ".join(cells) + f" | {dcell} | "
-                     + (f"{p:.3f}" if np.isfinite(p) else "–") + " |")
-        csv_rows.append({"dataset": ds, "metric": label, "paper": paper, "original_code": ocell,
+        lines.append(f"| {label} | " + (f"{pcell} | " if paper else "") + (f"{ocell} | " if o else "")
+                     + " | ".join(cells) + f" | {dcell} | " + (f"{p:.3f}" if np.isfinite(p) else "–") + " |")
+        csv_rows.append({"dataset": ds, "test_scaling": protocol, "metric": label, "paper": pv if paper else None,
+                         "original_code": ocell,
                          **{lab: c for (_, lab), c in zip(ARMS, cells)}, "delta_A5_minus_A0_pp": dcell,
                          "p_wilcoxon": None if not np.isfinite(p) else round(p, 4)})
     return lines, csv_rows
@@ -181,6 +184,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     res = ROOT / a.results if not Path(a.results).is_absolute() else Path(a.results)
     G = load(str(res), a.smoke)
+    Gp = load(str(res), a.smoke, protocol="per_split")
+    trainfit = any(r["config"].get("scaler") == "train_fit" for v in G.values() for r in v)
     orig = load_original(res)
     kind = f"reduced dev runs ({a.smoke.strip('_')})" if a.smoke else "full runs"
     md = [f"# Headline: original AOC-IDS vs UEFT-IDS — {kind}", "",
@@ -188,44 +193,63 @@ def main(argv=None):
           "Paper FPR is the SPEC §9 estimate (the paper reports accuracy and F1). Δ is paired over seeds; "
           "✓ marks a change in the better direction (no significance implied: with n seeds the smallest possible "
           "two-sided Wilcoxon p is 2/2^n, 0.0625 for n = 5, 0.0078 for n = 8).", ""]
+    if trainfit:
+        md += ["**Two test protocols, same final models.** (A) *Paper protocol:* the AOC-IDS code scales the test file "
+               "with a MinMaxScaler fit on the test file itself (SPEC §2 G7) — compare these numbers with the paper. "
+               "(B) *Train-fit scaling:* the test file is scaled with the scaler fit on the training file (standard "
+               "practice; no test statistics used). Training data and the whole online phase are identical in both; "
+               "only the final scoring of the test file differs. Every arm, A0 included, is scored both ways.", ""]
+    blocks = ([("per_split", Gp, "A. Paper protocol (test file scaled on its own) — compare with the paper", True),
+               ("train_fit", G, "B. Train-fit test scaling (scaler fit on the training file only)", False)]
+              if trainfit else [("per_split", G, "", True)])
     all_csv, notes = [], []
     summ = []
     for ds in ("nsl", "unsw"):
-        a0, a5 = G.get(("A0", ds, "", "none"), []), G.get(("A5", ds, "", "none"), [])
-        if not (a0 and a5):
-            continue
-        parts = []
-        for key, label in (("f1", "F1"), ("fpr", "FPR"), ("acc", "accuracy"), ("ece", "ECE")):
-            m0, m5 = (100 * np.mean([r["final"][key] for r in rr]) for rr in (a0, a5))
-            parts.append(f"{label} {m0:.2f} → {m5:.2f} ({m5 - m0:+.2f} pp)")
-        o = orig.get(ds)
-        ostr = (f"; unmodified original code: acc {100 * np.mean([r['acc'] for r in o.values()]):.2f}, "
-                f"F1 {100 * np.mean([r['f1'] for r in o.values()]):.2f}, FPR {100 * np.mean([r['fpr'] for r in o.values()]):.2f}"
-                if o else "")
-        summ.append(f"- **{ds.upper()}** (AOC-IDS A0 → UEFT-IDS A5, {min(len(a0), len(a5))} paired seed(s)): "
-                    + ", ".join(parts) + f". Paper: acc {PAPER[ds]['acc']:.2f}, F1 {PAPER[ds]['f1']:.2f}{ostr}.")
+        for proto, GG, _, _ in blocks:
+            a0, a5 = GG.get(("A0", ds, "", "none"), []), GG.get(("A5", ds, "", "none"), [])
+            if not (a0 and a5):
+                continue
+            parts = []
+            for key, label in (("f1", "F1"), ("fpr", "FPR"), ("acc", "accuracy"), ("ece", "ECE")):
+                m0, m5 = (100 * np.mean([r["final"][key] for r in rr]) for rr in (a0, a5))
+                parts.append(f"{label} {m0:.2f} → {m5:.2f} ({m5 - m0:+.2f} pp)")
+            o = orig.get(ds) if proto == "per_split" else None
+            ostr = (f"; unmodified original code: acc {100 * np.mean([r['acc'] for r in o.values()]):.2f}, "
+                    f"F1 {100 * np.mean([r['f1'] for r in o.values()]):.2f}, FPR {100 * np.mean([r['fpr'] for r in o.values()]):.2f}"
+                    if o else "")
+            pstr = (f". Paper: acc {PAPER[ds]['acc']:.2f}, F1 {PAPER[ds]['f1']:.2f}{ostr}" if proto == "per_split" else "")
+            which = {"per_split": " [paper protocol]", "train_fit": " [train-fit scaling]"}[proto] if trainfit else ""
+            summ.append(f"- **{ds.upper()}**{which} (AOC-IDS A0 → UEFT-IDS A5, {min(len(a0), len(a5))} paired seed(s)): "
+                        + ", ".join(parts) + pstr + ".")
     if summ:
         md += ["**Summary**", ""] + summ + [""]
     for ds in ("nsl", "unsw"):
-        lines, rows = headline(G, orig, ds, notes)
-        if lines:
-            md += [f"## {'NSL-KDD' if ds == 'nsl' else 'UNSW-NB15'}", ""] + lines + [""]
+        first = True
+        for proto, GG, title, paper in blocks:
+            lines, rows = headline(GG, orig if proto == "per_split" else {}, ds, notes if first else None,
+                                   paper=paper, protocol=proto)
+            if not lines:
+                continue
+            if first:
+                md += [f"## {'NSL-KDD' if ds == 'nsl' else 'UNSW-NB15'}", ""]
+            first = False
+            md += ([f"### {title}", ""] if title else []) + lines + [""]
             all_csv += rows
-            a5 = G.get(("A5", ds, "", "none"), [])
+            a5 = GG.get(("A5", ds, "", "none"), [])
             over = [k for k in ("acc", "f1") if a5 and 100 * np.mean([r["final"][k] for r in a5]) > CEILING[ds][k]]
             if over:
                 md += [f"**SPEC §9 check:** A5 mean {' and '.join(over)} exceed the paper's fully-labelled offline "
-                       f"ceiling ({CEILING[ds]['acc']:.2f} / {CEILING[ds]['f1']:.2f}). Leakage audit: `results/AUDIT.md`.", ""]
-            st_lines = stability(G, ds)
+                       f"ceiling ({CEILING[ds]['acc']:.2f} / {CEILING[ds]['f1']:.2f}, itself scored with the paper's "
+                       f"test scaling). Leakage audit: `results/AUDIT.md`.", ""]
+            st_lines = stability(GG, ds)
             if st_lines:
-                md += [f"### Stability over seeds ({ds.upper()}, A0 vs A5, same seeds)", "",
+                md += [f"#### Stability over seeds ({ds.upper()}, A0 vs A5, same seeds)", "",
                        "Same initial model per seed in both arms, so the variance test is paired (Pitman-Morgan).", ""]                     + st_lines + [""]
-            gl = g7_note(G, ds)
-            if gl:
-                md += [f"### Side note: test-file scaling (SPEC §2 G7, {ds.upper()})", "",
-                       "The paper's code scales the test file with its own MinMaxScaler. Runs tagged `trainfit` score "
-                       "the same final model on both versions of the test file; the headline numbers above use the "
-                       "paper's scaling. Reported only as a side note (SPEC §2 G7).", ""] + gl + [""]
+        gl = g7_note(G, ds)
+        if gl:
+            md += [f"### Side note: test-file scaling (SPEC §2 G7, {ds.upper()})", "",
+                   "Runs tagged `trainfit` score the same final model on both versions of the test file.", ""] + gl + [""]
+    G = Gp                      # per-seed check against the unmodified original code: the paper's scaling
     lines, seed_rows = per_seed(G, orig)
     md += ["## Per seed: unmodified original code vs reproduction (A0) vs UEFT-IDS full (A5)", "",
            "`identical` = same test confusion counts. Small differences on GPU can come from non-deterministic "

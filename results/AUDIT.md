@@ -46,3 +46,26 @@ method setting: it adds seeds and the G7 side note only.
 
 No path from test labels into training, the head, the threshold or any selected hyperparameter was found. The one
 test-based choice (G9 epochs) is the spec's own baseline-reproduction rule and is used identically by every arm.
+
+## 5. Run 5: test-file scaling (SPEC §2 G7)
+
+The reason is the feature ranges below, which use no labels. For full disclosure: one earlier mechanics smoke
+(A5, seed 5009, 6,000 stream rows) had already shown a lower test FPR under train-fit scaling (3.29 vs 7.25), so the
+effect was not unknown when this was decided. Both scalings are reported for every arm, so nothing is hidden by the
+choice.
+The AOC-IDS code fits a separate MinMaxScaler on the test file. Comparing per-feature min/max of `UNSWTrain.csv`
+and `UNSWTest.csv` (labels never read):
+- **Test range about half the train range:** `ct_flw_http_mthd` (0.53×), `is_ftp_login` (0.50×), `ct_ftp_cmd`
+  (0.50×) and `sinpkt` (0.71×). These test values come out up to 2× larger than the same raw value in training.
+- **Test range 1.5–1.9× the train range:** `tcprtt`, `synack`, `ackdat` and `djit`. These test values come out
+  compressed.
+
+That is an artificial shift between training and test. Scaling the test file with the scaler fit on the training file
+(`--scaler train_fit`) is standard practice. It also uses no test statistics at all, while the paper's per-file
+scaling uses the test file's own min/max. Under `train_fit`, 0.003 % of test cells fall outside [0, 1].
+
+The change touches **evaluation only**. The training file is scaled identically, and the online phase and the initial
+models are unchanged (`tests/test_runner.py::test_train_fit_scaler_keeps_training_data`). Every run, A0 included,
+scores the same final model both ways (`final` = train-fit, `final.per_split_test` = paper scaling). Both are
+reported side by side, and the comparison with the paper uses the paper scaling. No setting was chosen on either
+test version.

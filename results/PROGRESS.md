@@ -430,3 +430,17 @@ Loose ends from Phases 0–7 fixed; everything below is ready for the full runs.
   3. Report: paired variance test (stability section), the G7 side-note table, and the §9 ceiling check.
   - Same `RUN_ID`, so run 3 is restored whole and only 34 new runs execute; estimate ≈ 1.5 h (REPRO.md).
 - `pytest -q`: 50 passed, 1 skipped.
+
+### 2026-12-07 — Run 4 results and the run-5 plan (test-file scaling, both protocols)
+- **Run 4 (Kaggle, UNSW, 8 seeds; ran with the code on GitHub at 763a793, so phase `g7` and the new report sections did not run):** A5 vs A0 on the test set: acc 89.98 ± 0.36 vs 89.59 ± 0.79, F1 90.52 ± 0.38 vs 90.26 ± 1.08, FPR 6.31 ± 0.44 vs 8.38 ± 3.19, AUROC 97.06 vs 96.46 (p 0.008), ECE 1.20 vs 35.04 (p 0.008), 4.4 vs 51.1 min per run. A6 = A5 (ΔF1 −0.01, ΔFPR −0.06). This confirms run 3 at n = 8.
+- **User request (2026-12-07):** improve the results further, major changes allowed as long as the core idea stays, ~3 h, keep the conveniences.
+- **Where the remaining error is (stream labels and feature statistics only; no test labels):**
+  1. *The stream is saturated for this backbone.* On the initial models, every head on the embeddings reaches stream AUROC 98.8–98.9: the current per-branch LR, and LightGBM on the embeddings. LightGBM on the raw features reaches 99.2 (+1.5–2 stream F1), but that would replace the AOC-IDS model, so it is not used. Exact label-conflicting duplicates are only 0.46 % of attacks.
+  2. *Two method candidates, A5, seeds 5009/5010, full streams, `--stream_only`.* Pre-registered rule: adopt if pooled stream F1 rises ≥ 0.3 at ≤ +0.1 pp stream FPR. Pooled stream F1 / FPR: current 89.66 / 0.89; `--probe_data pool` (probe fit on X0 + Accept-tier pseudo-labels, threshold still on X0 true normals; new flag, default `x0`) 89.65 / 0.89; `--epoch_1 2` 89.69 / 0.88. **Neither is adopted.** The flag stays, off.
+  3. *The test file is scaled differently from the training file (SPEC §2 G7).* Per-feature ranges differ by up to 2× (`results/AUDIT.md` §5), an artificial shift. Stream FPR is 0.9 % but test FPR 6.3 %.
+- **Run 5 = protocol change for every arm, A0 included; no method change.** Every run uses `--scaler train_fit` (test file scaled with the training-file scaler) and also scores the same final model with the paper's per-file scaling (`final.per_split_test`, now with `mode_fpr` for S1). Report: headline block A (paper scaling, compare with the paper) and block B (train-fit scaling). main.md: sections 1–7 train-fit, section 8 paper scaling. Plot 2 shows both side by side.
+  - New phase `operating`: A5 at X0 FPR budgets 0.01 / 0.02 (tags `fpr0.01`, `fpr0.02`), 8 seeds. It is reported as an operating-point trade-off; the headline stays at the pre-registered 0.005.
+  - New `RUN_ID` `run5-trainfit`. All initial models (8 seeds + S1) and the S1 A0 runs are imported from run 4. Static A0 runs are re-run because they were scored with the paper scaling only (`import_results` checks the scaler). Run 4's analyst/deviation runs stay in `results/previous/`.
+  - Runtime: A0 with a restored model takes ~10 min; the 51 min in the tables included 800-epoch initial training. 70 runs, simulated 2.2 h runner time + ~15 min setup.
+- **Caveat, stated before the run:** in a reduced smoke (seed 5009, 6,000 stream rows; not a result) A0 under train-fit scaling had FPR 0.54 % with recall 73 %. A5 had FPR 3.29 % with recall 84 %, and better acc/F1. Under the train-fit protocol A5 may therefore win on F1/accuracy/recall but not on FPR.
+- `pytest -q`: 51 passed, 1 skipped.
