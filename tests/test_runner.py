@@ -54,22 +54,29 @@ def test_phase_jobs(tmp_path):
 
 
 def test_default_plan_size():
-    """The default Kaggle plan (run 5, UNSW only) stays under 3 h: guard against the job list silently growing.
-    Run 5 = A0/A3/A5 and A1/A4/A6 x 8 seeds, S1 A3/A4 x 3 seeds, A5 at 2 other FPR budgets x 8 seeds; every initial model comes from run 4, so no job trains
-    an 800-epoch model (A0 with a restored model is ~10 min, not ~53)."""
+    """The default Kaggle plan (run 6, UNSW only) stays around 3 h: guard against the job list silently growing.
+    Run 6 = A0/A3/A5 and A1/A4 x 8 seeds. A0 reuses run 5's 800-epoch models; the UEFT arms read log1p inputs and
+    share one 400-epoch initial model per seed (its own checkpoint, never the A0 one)."""
     S = kr.Settings()
     st = {"unsw_epochs": 800, "grid_flags": []}
     assert S.datasets == ["unsw"] and S.n_parallel == 4 and S.scaler == "train_fit"
-    assert S.seeds == [5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016] and S.aux_seeds == [5009, 5010, 5011]
-    assert S.phases == ["core", "ablation", "shift", "operating"]
+    assert S.seeds == [5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016]
+    assert S.phases == ["core", "ablation"]
     jobs = [j for ph in S.phases for j in kr.build_phase(ph, S, st)]
     assert all(j.ds == "unsw" for j in jobs) and len({j.name for j in jobs}) == len(jobs)
     n = {ph: len(kr.build_phase(ph, S, st)) for ph in S.phases}
-    assert n == {"core": 24, "ablation": 24, "shift": 6, "operating": 16}
-    # every run is scored with the train-fit test scaling (and also per file, in run.py); initial models shared
+    assert n == {"core": 24, "ablation": 16}
     assert all(j.cmd[j.cmd.index("--scaler") + 1] == "train_fit" for j in jobs)
-    core = {j.key: j.ckpt for j in kr.build_phase("core", S, st)}
-    assert all(core[j.key] == j.ckpt for j in kr.build_phase("ablation", S, st))
+    ep = {j.name.split("_")[0]: j.cmd[j.cmd.index("--epochs") + 1] for j in jobs}
+    assert ep == {"A0": "800", "A1": "400", "A3": "400", "A4": "400", "A5": "400"}
+    a0 = {j.ckpt.name for j in jobs if j.name.startswith("A0")}
+    ue = {j.ckpt.name for j in jobs if not j.name.startswith("A0")}
+    assert all(c.startswith("unsw_") and "_e800" in c and "log1p" not in c for c in a0)
+    assert all("_e400_log1p" in c for c in ue) and len(ue) == 8 and not (a0 & ue)
+    # UEFT jobs of one seed share one checkpoint key, so they never train it twice at once
+    assert len({j.key for j in jobs if not j.name.startswith("A0")}) == 8
+    dep = {j.name for j in jobs if "--deploy" in j.cmd}
+    assert dep == {f"{a}_unsw_{s}" for a in ("A0", "A3", "A5") for s in S.seeds}
 
 
 def test_train_fit_scaler_keeps_training_data():
@@ -150,7 +157,18 @@ def test_import_results(tmp_path):
     (src / "ckpt").mkdir()
     for f in ("A0_nsl_5009.json", "A0_unsw_5009.json", "A0_nsl_5009_flip0.json", "A3_nsl_5009.json",
               "unsw_epochs.json", "grid/winner.json"):
-        (src / "results" / f).write_text('{"config": {"scaler": "train_fit"}}')
+        (src / "results" / f).write_text('{"config": {"scaler": "train_fit", "deploy": true}}')
+    (src / "results" / "A3_nsl_5009.json").write_text('{"config": {"scaler": "per_split"}}')   # older method version
+    # run 6: same method version (train_fit) is reused, except deploy arms' static runs without the deploy phase
+    L = '"input_tf": "log1p"'
+    for f, c in (("A5_unsw_5011.json", '{"scaler": "train_fit", ' + L + '}'),
+                 ("A5_unsw_5012.json", '{"scaler": "train_fit", "deploy": true, ' + L + '}'),
+                 ("A1_unsw_5011.json", '{"scaler": "train_fit", ' + L + '}'),
+                 ("A5_unsw_5011_fpr0.01.json", '{"scaler": "train_fit", ' + L + '}'),
+                 ("A3_unsw_5011_benign_holdout.json", '{"scaler": "train_fit", ' + L + '}'),
+                 ("A1_unsw_5012.json", '{"scaler": "per_split", ' + L + '}'),
+                 ("A4_unsw_5012.json", '{"scaler": "train_fit"}')):        # run 5: original inputs -> not reused
+        (src / "results" / f).write_text('{"config": ' + c + '}')
     # run 5: an A0 scored with the paper's test scaling only is NOT reused (rescored), its S1 run is
     (src / "results" / "A0_unsw_5010.json").write_text('{"config": {"scaler": "per_split"}}')
     (src / "results" / "A0_unsw_5010_benign_holdout.json").write_text('{"config": {"scaler": "per_split"}}')
@@ -161,6 +179,10 @@ def test_import_results(tmp_path):
     assert n["run_id"] == "run2" and n["ckpt"] == 1 and (root / "ckpt" / "unsw_5009_e800.pt").exists()
     assert (res / "A0_unsw_5009.json").exists()                          # default datasets: UNSW only
     assert not (res / "A0_unsw_5010.json").exists() and (res / "A0_unsw_5010_benign_holdout.json").exists()
+    assert not (res / "A5_unsw_5011.json").exists() and (res / "A5_unsw_5012.json").exists()
+    assert (res / "A1_unsw_5011.json").exists() and (res / "A5_unsw_5011_fpr0.01.json").exists()
+    assert (res / "A3_unsw_5011_benign_holdout.json").exists() and not (res / "A1_unsw_5012.json").exists()
+    assert not (res / "A4_unsw_5012.json").exists()
     assert not (res / "A0_nsl_5009.json").exists() and (res / "previous" / "run2" / "A0_nsl_5009.json").exists()
     kr.import_results(src, root, datasets=("nsl", "unsw"))
     assert (res / "A0_nsl_5009.json").exists() and (res / "A0_nsl_5009_flip0.json").exists()

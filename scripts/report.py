@@ -185,6 +185,7 @@ def main(argv=None):
     res = ROOT / a.results if not Path(a.results).is_absolute() else Path(a.results)
     G = load(str(res), a.smoke)
     Gp = load(str(res), a.smoke, protocol="per_split")
+    Gd = load(str(res), a.smoke, protocol="deploy")
     trainfit = any(r["config"].get("scaler") == "train_fit" for v in G.values() for r in v)
     orig = load_original(res)
     kind = f"reduced dev runs ({a.smoke.strip('_')})" if a.smoke else "full runs"
@@ -199,9 +200,23 @@ def main(argv=None):
                "(B) *Train-fit scaling:* the test file is scaled with the scaler fit on the training file (standard "
                "practice; no test statistics used). Training data and the whole online phase are identical in both; "
                "only the final scoring of the test file differs. Every arm, A0 included, is scored both ways.", ""]
+    tfs = {r.get("config", {}).get("input_tf", "none") for g in G.values() for r in (g if isinstance(g, list) else [])}
+    if "log1p" in tfs:
+        md += ["**Inputs.** The UEFT-IDS arms read log(1 + x) of every raw feature before the same MinMax scaling "
+               "(run 6; chosen on stream labels only, `results/PROGRESS.md`). A0 reads the paper's inputs. Both are "
+               "scaled by the same protocol in each block below.", ""]
     blocks = ([("per_split", Gp, "A. Paper protocol (test file scaled on its own) — compare with the paper", True),
                ("train_fit", G, "B. Train-fit test scaling (scaler fit on the training file only)", False)]
               if trainfit else [("per_split", G, "", True)])
+    if Gd:
+        blocks.append(("deploy", Gd, "C. Deployment protocol: online adaptation on the paper's test file "
+                                     "(prequential; each row predicted before any update; no test labels in training)",
+                       False))
+        md += ["**(C) Deployment protocol.** After A and B, each run keeps adapting online on the paper-scaled test "
+               "file exactly as on the stream (A0: its pseudo-labels + RandomFlip; UEFT: the trust gate). Every batch "
+               "is predicted by the current model before the run may adapt on it (test-then-train), so each test "
+               "row is scored once and its label is never used for training. This is the online-IDS setting both "
+               "methods are designed for; the paper itself scores a frozen model (A).", ""]
     all_csv, notes = [], []
     summ = []
     for ds in ("nsl", "unsw"):
@@ -218,7 +233,8 @@ def main(argv=None):
                     f"F1 {100 * np.mean([r['f1'] for r in o.values()]):.2f}, FPR {100 * np.mean([r['fpr'] for r in o.values()]):.2f}"
                     if o else "")
             pstr = (f". Paper: acc {PAPER[ds]['acc']:.2f}, F1 {PAPER[ds]['f1']:.2f}{ostr}" if proto == "per_split" else "")
-            which = {"per_split": " [paper protocol]", "train_fit": " [train-fit scaling]"}[proto] if trainfit else ""
+            which = {"per_split": " [paper protocol]", "train_fit": " [train-fit scaling]",
+                     "deploy": " [deployment protocol]"}[proto] if trainfit else ""
             summ.append(f"- **{ds.upper()}**{which} (AOC-IDS A0 → UEFT-IDS A5, {min(len(a0), len(a5))} paired seed(s)): "
                         + ", ".join(parts) + pstr + ".")
     if summ:

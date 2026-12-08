@@ -15,7 +15,7 @@ import torch
 
 from ueft.config import parse_config
 from ueft.data import load_dataset, mode_mask
-from ueft.loop import final_eval, online_phase
+from ueft.loop import deploy_phase, final_eval, online_phase
 from ueft.metrics import git_hash, write_json
 
 warnings.filterwarnings("ignore")
@@ -54,12 +54,17 @@ def run_one(cfg, data, seed, device, log=print, alt_test=None) -> dict:
         fa, _ = final_eval(cfg, st, alt_test.x_test, alt_test.y_test, device, alt_test.test_family, mode_mask=mma)
         final["per_split_test"] = {k: fa[k] for k in ("tp", "fp", "tn", "fn", "acc", "prec", "rec", "f1", "fpr", "tnr",
                                                       "auroc", "fpr_at_95tpr", "ece", "mode_n", "mode_fpr") if k in fa}
+    if cfg.deploy:   # protocol C (run 6): after both frozen scorings, keep adapting online on the paper's test file
+        dt = alt_test if alt_test is not None else data
+        final["deploy"] = deploy_phase(cfg, st, dt.x_test, dt.y_test, device, log=log)
+        log(f"[seed {seed}] DEPLOY (prequential, paper test scaling) acc={final['deploy']['acc']:.4f} "
+            f"f1={final['deploy']['f1']:.4f} fpr={final['deploy']['fpr']:.4f}")
     final["sec_total"] = time.time() - t0
     final["sec_initial"] = st.sec_initial
     final["ckpt_loaded"] = st.ckpt_loaded
     res = {"config": {**cfg.to_dict(), "seed": seed, "device": str(device)},
            "git": git_hash(), "prototypes_init": st.proto_info or None,
-           "rounds": st.rounds, "final": final}
+           "rounds": st.rounds, "final": final, **({"deploy_rounds": st.deploy_rounds} if cfg.deploy else {})}
     write_json(result_path(cfg, seed), res)
     log(f"[seed {seed}] TEST acc={final['acc']:.4f} f1={final['f1']:.4f} fpr={final['fpr']:.4f} "
         f"auroc={final['auroc']:.4f} ece={final['ece']:.4f} -> {result_path(cfg, seed)}")
@@ -69,8 +74,8 @@ def run_one(cfg, data, seed, device, log=print, alt_test=None) -> dict:
 def main(argv=None):
     cfg = parse_config(argv)
     device = torch.device(f"cuda:{cfg.cuda}" if torch.cuda.is_available() else "cpu")
-    data = load_dataset(cfg.dataset, cfg.scaler)
-    alt = load_dataset(cfg.dataset, "per_split") if cfg.scaler != "per_split" and not cfg.stream_only else None
+    data = load_dataset(cfg.dataset, cfg.scaler, input_tf=cfg.input_tf)
+    alt = load_dataset(cfg.dataset, "per_split", input_tf=cfg.input_tf) if cfg.scaler != "per_split" and not cfg.stream_only else None
     for seed in cfg.seeds:
         if cfg.skip_existing and result_path(cfg, seed).exists():
             print(f"[seed {seed}] exists, skipped: {result_path(cfg, seed)}")

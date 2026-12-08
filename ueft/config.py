@@ -34,6 +34,7 @@ class Config:
     target_recall: float = 0.0      # probe only: X0 attack recall at the threshold (0 = probe's p > 0.5)
     target_fpr: float = 0.0         # probe only: FPR on the X0 normals at the threshold (> 0 overrides target_recall)
     probe_data: str = "x0"          # probe fit rows: x0 (run 3) | pool = X0 + Accept-tier pseudo-labels (DEVIATION run 5)
+    deploy: bool = False            # after the frozen test scoring: prequential online adaptation on the test file (run 6)
     triage: bool = False            # SPEC §4.4 C4 (forces flip_percent = 0)
     tau_acc: float = 0.5            # ✱ SPEC §4.4 / §7.3 grid
     conf_hi_a: float = 0.6          # ✱ SPEC §4.4 / §7.3 grid
@@ -48,6 +49,8 @@ class Config:
     drift_scope: str = "pred_normal"  # pred_normal = SPEC; both = DEVIATION: + whole-batch channel (ueft/drift.py)
     psi_absorb: str = "accepted"    # accepted = SPEC; pred_normal = DEVIATION: EMA ref absorbs all predicted normals
     scaler: str = "per_split"       # SPEC §2 G7
+    hybrid: str = "none"            # none | lgb = DEVIATION (run 6): LightGBM on X0 fused with the probe (head.py)
+    input_tf: str = "none"          # none = original inputs; log1p = DEVIATION (run 6): log(1+x) before MinMax (data.py)
     shift: str = "none"             # SPEC §7.2: none | benign_holdout (S1) | family_holdout (S2, NSL)
     # run management
     arm: str = "A0"
@@ -75,28 +78,37 @@ class Config:
 # A0 88.01 / 0.96 / 78.94; fpr 0.005: 89.66 / 0.89 / 81.59 (only candidate within A0's FPR); fpr 0.01: 91.40 / 1.55;
 # fpr 0.02: 93.07 / 2.84; rec 0.90: 93.62 / 3.45; rec 0.95: 95.33 / 7.58.
 PROBE = dict(decision="probe", target_recall=0.0, target_fpr=0.005)
+# Run 6 (DEVIATION, user request 2026-12-08 "major changes allowed, keep the core idea"): the UEFT arms read log1p
+# inputs (ueft/data.py). Chosen on STREAM labels only (seed 5009, frozen initial model, probe at the 0.5 % X0 budget):
+# stream AUROC MinMax vs log1p at 200 / 400 epochs 98.66 / 98.74 vs 98.87 / 98.95; under the paper's test-file scaling
+# applied to the stream 98.55 / 98.64 vs 98.84 / 98.93, FPR 1.56 / 1.49 vs 0.99 / 1.05 (results/PROGRESS.md).
+# Plus --hybrid lgb (DEVIATION, run 6): LightGBM fit once on X0, fused with the probe (head.TreeExpert). A5 seed 5009,
+# stream deployment proxy (stream labels only), acc / F1 / FPR / AUROC, log1p -> log1p + tree: clean 87.54 / 89.95 /
+# 0.69 / 98.97 -> 89.21 / 91.41 / 0.57 / 99.16; paper-scaling distortion 88.39 / 90.71 / 0.99 / 98.93 -> 89.67 /
+# 91.82 / 1.01 / 99.05. A0 keeps the original inputs and head (it is the paper's method).
+LOG = dict(input_tf="log1p", hybrid="lgb")
 PRESETS: dict[str, dict] = {
     "A0": dict(head="legacy", prototypes="1"),     # AOC-IDS reproduced (flip on)
     # A1 = posterior head (flip on). Phase 1 FALLBACK (SPEC §6, user decision 2026-12-06): K = 1, because
     # K = auto raised test FPR on the dev runs (results/PROGRESS.md). K = auto stays available via
     # `--prototypes auto` (dev results tagged 'kauto'). Later arms built on A1 (A3+) inherit K = 1.
-    "A1": dict(head="posterior", prototypes="1", **PROBE),
+    "A1": dict(head="posterior", prototypes="1", **PROBE, **LOG),
     # Gated arms use --calib classwise (user decision 2026-12-06, results/PROGRESS.md Phase 2).
     # A2 = gate only, single centroid. A3 = A1 + gate; with the Phase 1 K = 1 fallback A3 has the
     # same flags as A2 (kept as a separate name so tables line up with SPEC §5).
-    "A2": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
+    "A2": dict(head="posterior", prototypes="1", **PROBE, **LOG, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0),
-    "A3": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
+    "A3": dict(head="posterior", prototypes="1", **PROBE, **LOG, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0),
-    "A4": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
+    "A4": dict(head="posterior", prototypes="1", **PROBE, **LOG, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
                drift_scope="both", psi_absorb="pred_normal"),
-    "A5": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
+    "A5": dict(head="posterior", prototypes="1", **PROBE, **LOG, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
                drift_scope="both", psi_absorb="pred_normal", buffer="reservoir", buffer_mult=0.2),
     # A5 buffer_mult = 0.2: DEVIATION (user decision 2026-12-06). The spec cap 3·|X0| only binds around
     # round 50 of 51 on NSL, so per-round cost could not stay flat (results/PROGRESS.md, Phase 5).
-    "A6": dict(head="posterior", prototypes="1", **PROBE, evidence=True, calibrate=True, calib="classwise",
+    "A6": dict(head="posterior", prototypes="1", **PROBE, **LOG, evidence=True, calibrate=True, calib="classwise",
                triage=True, flip_percent=0.0, drift=True, anchor_track=True, psi_ref="pred_normal",
                drift_scope="both", psi_absorb="pred_normal", buffer="reservoir", buffer_mult=0.2, xai="gate"),
 }
@@ -139,12 +151,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target_recall", type=float, default=None)
     p.add_argument("--target_fpr", type=float, default=None)
     p.add_argument("--probe_data", choices=["x0", "pool"], default=None)
+    p.add_argument("--deploy", action="store_true", default=None)
     p.add_argument("--triage", action="store_const", const=True, default=None)
     p.add_argument("--tau_acc", type=float, default=None)
     p.add_argument("--conf_hi_a", type=float, default=None)
     p.add_argument("--q_max", type=int, default=None)
     p.add_argument("--review_budget", type=float, default=None)
     p.add_argument("--scaler", choices=["per_split", "train_fit"], default=None)
+    p.add_argument("--input_tf", choices=["none", "log1p"], default=None)
+    p.add_argument("--hybrid", choices=["none", "lgb"], default=None)
     p.add_argument("--shift", choices=["none", "benign_holdout", "family_holdout"], default=None)
     p.add_argument("--drift", action="store_const", const=True, default=None)
     p.add_argument("--anchor_track", action="store_const", const=True, default=None)

@@ -27,8 +27,8 @@ from .buffer import StratifiedReservoir
 from .drift import AnchorReservoir, DriftMonitor
 from . import calibration as cal
 from .evidence import MahalanobisNovelty, evidence_vector
-from .head import apply_posterior, fit_posterior, fit_probe, legacy_head, loggable_fits
-from .metrics import ece_confidence, final_metrics, minmax, pseudo_label_metrics
+from .head import TreeExpert, apply_posterior, fit_posterior, fit_probe, fuse_hybrid, legacy_head, loggable_fits
+from .metrics import confusion, ece_confidence, final_metrics, from_counts, minmax, pseudo_label_metrics
 from .prototypes import Prototypes, assign, embed, mode_service_table
 from .triage import ACCEPT, QUARANTINE, REVIEW, TriageParams, triage
 
@@ -47,6 +47,7 @@ class OnlineState:
     sec_initial: float = 0.0
     protos: Prototypes | None = None   # C1 (posterior head only)
     probe_models: dict | None = None   # --decision probe: per-branch logistic models (warm start)
+    tree: object = None                # --hybrid lgb: TreeExpert fit once on X0 (head.py)
     proto_info: dict = field(default_factory=dict)
     stream_conf: list = field(default_factory=list)      # C3 logging: conf / correctness on the stream
     stream_correct: list = field(default_factory=list)
@@ -65,6 +66,9 @@ class OnlineState:
     v_x0_en: np.ndarray | None = None       # all X0 embeddings (whole-batch drift channel)
     drift_all: DriftMonitor | None = None   # DEVIATION --drift_scope both
     buffer: StratifiedReservoir | None = None  # C6 (SPEC §4.6)
+    optimizer: object = None
+    criterion: object = None
+    deploy_rounds: list = field(default_factory=list)   # --deploy: rounds on the deployment (test) traffic
     seed: int = 0
     t: int = 0
 
@@ -95,6 +99,8 @@ def ckpt_path(cfg: Config, seed: int, device) -> Path:
     # X0 and the initial model are the same; only the test file differs (SPEC §2 G7). The G7 side note reuses them.
     if cfg.shift != "none":
         name += f"_{cfg.shift}"
+    if cfg.input_tf != "none":   # other inputs -> another initial model
+        name += f"_{cfg.input_tf}"
     name += "_cpu" if torch.device(device).type == "cpu" else ""
     return Path(cfg.ckpt_dir) / f"{name}.pt"
 
@@ -153,6 +159,11 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
     else:
         fits = fit_posterior(st.protos, model, st.x_pool, st.y_det, fix_pi=cfg.fix_pi, tied=cfg.head_var == "tied")
     out = apply_posterior(st.protos, fits, model, x)
+    hyb = None
+    if st.tree is not None and cfg.decision == "probe":   # DEVIATION (run 6): probe x LightGBM product of experts
+        z0p = sum(v_x0[b] @ fits[b]["w"] + fits[b]["c"] for b in ("en", "de")) / 2.0
+        hyb = lambda o, t: fuse_hybrid(o, z0p, st.tree.oof, st.y0, t, cfg.target_fpr)   # noqa: E731
+        out = hyb(out, st.tree.score(x))
     hist = np.bincount(out["mode_en"], minlength=st.protos.k["en"]).tolist()
     hlog = {"K": dict(st.protos.k), "proto_cos_old_new": moved, "fits": fits, "mode_hist_en": hist}
     if cfg.evidence:   # C2 (SPEC §4.2): logged only until triage (Phase 3) uses it
@@ -160,6 +171,8 @@ def _predict(cfg: Config, st: OnlineState, x: torch.Tensor) -> tuple[dict, dict]
         out["ev"] = evidence_vector(out, nov)
     if cfg.calibrate:  # C3 (SPEC §4.3): T fit on X0 scores with their true labels
         out0 = apply_posterior(st.protos, fits, model, st.x0)
+        if hyb is not None:
+            out0 = hyb(out0, st.tree.oof)              # X0's tree scores are out-of-fold
         z0 = out0["z"]
         y0 = st.y0.detach().cpu().numpy()
         # PSI reference = X0 normals the current model predicts as normal (DEVIATION --psi_ref pred_normal)
@@ -436,6 +449,10 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
         if cfg.drift_scope == "both":
             st.drift_all = DriftMonitor()
     st.seed = seed
+    if cfg.hybrid == "lgb":   # DEVIATION (run 6): fit once on X0, own seeds (head.TreeExpert)
+        t_t = time.time()
+        st.tree = TreeExpert(st.x0, st.y0, seed + TREE_SEED_OFFSET)
+        log(f"[seed {seed}] tree expert fit on |X0|={len(st.x0)} in {time.time() - t_t:.1f}s")
     if cfg.buffer == "reservoir":
         st.buffer = StratifiedReservoir(cap=int(cfg.buffer_mult * len(st.x0)), seed=seed)   # SPEC §4.6
     if cfg.anchor_track:
@@ -452,8 +469,29 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
                 tag, _x0_normal(st).cpu().numpy(), feature_names)
         log(f"[seed {seed}] prototypes: K={st.protos.k} silhouette={st.protos.silhouette}")
 
+    st.optimizer, st.criterion = optimizer, criterion
+    _rounds(cfg, st, x_left, y_left, tag_left, device, log)
+    return st
+
+
+def _scores(cfg: Config, out: dict) -> tuple:
+    """(pred, score, conf) of one batch, as final_eval scores the test set (for prequential metrics)."""
+    if cfg.head == "legacy":
+        return out["pred"].numpy().copy(), np.asarray(out["s_G"]), minmax(out["conf_raw"])
+    if "p_cal" in out:
+        return out["pred"].numpy().copy(), out["p_cal"], np.maximum(out["p_cal"], 1.0 - out["p_cal"])
+    return out["pred"].numpy().copy(), out["s_G"], np.maximum(out["p_attack"], 1.0 - out["p_attack"])
+
+
+def _rounds(cfg: Config, st: OnlineState, x_left, y_left, tag_left, device, log=print, phase: str = "stream",
+            collect: list | None = None) -> None:
+    """Online rounds over x_left in batches of sample_interval: predict -> (triage | pseudo-label + RandomFlip) ->
+    fine-tune. Labels y_left are used for LOGGING only (pseudo-label metrics), never for training."""
     m = cfg.sample_interval
-    t = 0
+    t = len(st.rounds) + len(st.deploy_rounds)
+    seed, model = st.seed, st.model
+    optimizer, criterion = st.optimizer, st.criterion
+    vlog = log if cfg.verbose else None
     while len(x_left) > 0:
         t_round = time.time()
         if len(x_left) < m:
@@ -488,6 +526,8 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
             st.x_pool = torch.cat((st.x_pool.to(device), xb.to(device)))
             st.y_pool = torch.cat((st.y_pool.clone(), torch.as_tensor(train_lbl, device=device, dtype=torch.long)))
         st.round_preds.append(pred.clone())
+        if collect is not None:
+            collect.append(_scores(cfg, out))
         pl = pseudo_label_metrics(yb, pred)                  # logging only; measured before flipping
         sig = _signal_log(out, yb)
         if "conf" in out:
@@ -507,12 +547,12 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
                 ta = tagb & (tier_b == ACCEPT)
                 shift_log["tag_accept_frac"] = float(ta.sum() / tagb.sum())
                 shift_log["tag_accept_acc"] = float((p_np[ta] == yb.numpy()[ta]).mean()) if ta.any() else None
-        rec = {"t": t, "n_stream": int(len(xb)), **pl, "flip_n": num_zero,
+        rec = {"t": t, "phase": phase, "n_stream": int(len(xb)), **pl, "flip_n": num_zero,
                "D_t": None, "psi_frozen": None,
                **tlog, "T": None, **_loggable(head_log), **sig, **shift_log,
                "pool_size": int(len(st.x_pool)),
                "sec": time.time() - t_round}
-        st.rounds.append(rec)
+        (st.rounds if phase == "stream" else st.deploy_rounds).append(rec)
         tmsg = ""
         if cfg.triage:
             tf, ap = tlog["tier_frac"], tlog["accept_precision"]
@@ -524,10 +564,46 @@ def online_phase(cfg: Config, x_train, y_train, seed: int, device, log=print,
                     tmsg += f" D_all={tlog['D_t_all']:.3f} psi_frozen_all={tlog['psi_frozen_all']:.3f}"
         if shift_log.get("tag_n"):
             tmsg += f" tag_n={shift_log['tag_n']} tag_pred_attack={shift_log['tag_pred_attack']:.3f}"
-        log(f"[seed {seed}] round {t}: n={rec['n_stream']} pl_prec={pl['pl_precision']:.4f} "
+        log(f"[seed {seed}] {phase} round {t}: n={rec['n_stream']} pl_prec={pl['pl_precision']:.4f} "
             f"pl_fpr={pl['pl_fpr']:.4f}{tmsg} pool={rec['pool_size']} {rec['sec']:.1f}s")
         t += 1
-    return st
+
+
+TREE_SEED_OFFSET = 8001    # documented offset: LightGBM / fold seeds of --hybrid lgb
+DEPLOY_RNG_OFFSET = 7001   # documented offset: order of the deployment traffic (own RNG; global RNG untouched)
+
+
+def deploy_phase(cfg: Config, st: OnlineState, x_dep, y_dep, device, log=print) -> dict:
+    """--deploy (DEVIATION, run 6): keep adapting online on the deployment traffic, here the test file.
+
+    Prequential ("test-then-train"): each batch of `sample_interval` rows is predicted by the CURRENT model before
+    the same loop as the stream (triage + bounded buffer, or A0's pseudo-labels + RandomFlip) may adapt on it. The
+    metrics are computed on those predictions, so every test row is scored exactly once, before any update that
+    could have used it. y_dep is used ONLY for the metrics and per-round logging, never for training. The analyst arm
+    (--review_budget > 0) would use labels and is refused. The order of the rows is a fixed random permutation
+    (seed + DEPLOY_RNG_OFFSET), the same for every arm of a seed."""
+    if cfg.review_budget > 0:
+        raise ValueError("--deploy with --review_budget > 0 would train on test labels")
+    n = len(x_dep)
+    order = np.random.default_rng(st.seed + DEPLOY_RNG_OFFSET).permutation(n)
+    xd = x_dep[torch.from_numpy(order)].to(device)
+    yd = (y_dep.detach().cpu() if torch.is_tensor(y_dep) else torch.as_tensor(y_dep))[torch.from_numpy(order)]
+    collect: list = []
+    t0 = time.time()
+    _rounds(cfg, st, xd, yd.clone(), np.zeros(n, bool), device, log, phase="deploy", collect=collect)
+    pred = np.concatenate([c[0] for c in collect])
+    score = np.concatenate([np.asarray(c[1], float) for c in collect])
+    conf = np.concatenate([np.asarray(c[2], float) for c in collect])
+    fm = final_metrics(yd.numpy(), pred, score, conf)
+    fm.pop("reliability", None)
+    # first vs second half of the deployment traffic: does adaptation help as it goes?
+    h = n // 2
+    for k, sl in (("first_half", slice(0, h)), ("second_half", slice(h, n))):
+        cm = {**confusion(yd.numpy()[sl], pred[sl])}
+        fm[k] = {**cm, **from_counts(**cm)}
+    fm["rounds"] = len(st.deploy_rounds)
+    fm["sec"] = time.time() - t0
+    return fm
 
 
 def final_eval(cfg: Config, st: OnlineState, x_test, y_test, device, family=None,

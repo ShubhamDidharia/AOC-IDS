@@ -47,7 +47,13 @@ def load(results: str, smoke: str, filt: str = "", protocol: str = "primary") ->
         if not isinstance(r, dict) or "config" not in r or "final" not in r:
             continue                                                    # not a run file (e.g. unsw_epochs.json)
         c, f = r["config"], r["final"]
-        if protocol == "per_split":
+        if protocol == "deploy":            # run 6 protocol C: prequential online adaptation on the paper's test file
+            if "deploy" not in f:
+                continue
+            f = {**{k: v for k, v in f.items() if k not in ("per_family_recall", "mode_fpr", "mode_n", "deploy")},
+                 **{k: v for k, v in f["deploy"].items() if k not in ("first_half", "second_half")},
+                 "deploy_halves": {h: f["deploy"][h] for h in ("first_half", "second_half")}}
+        elif protocol == "per_split":
             if "per_split_test" in f:
                 f = {**{k: v for k, v in f.items() if k not in ("per_family_recall", "mode_fpr", "mode_n")},
                      **f["per_split_test"]}
@@ -493,6 +499,28 @@ def main():
                   for x in paired_tables(Gp) + criteria_table(Gp)]
         lines += [x.replace("## 7. Other tagged runs (reproduction epochs, flip sweep, deviations)",
                             "## 8d. Other tagged runs (paper scaling)") for x in other_tables(Gp)]
+    Gd = load(a.results, a.smoke, a.filter, protocol="deploy")
+    if Gd:
+        mt, s3 = main_tables(Gd), "## 3. Stream: pseudo-label quality, triage, cost"
+        sec = mt[:mt.index(s3) - 1] if s3 in mt else mt
+        lines += ["", "# 9. Deployment protocol: online adaptation on the paper's test file (prequential)", "",
+                  "After the frozen scorings above, each run keeps adapting online on the test file (paper scaling), "
+                  "in batches of `sample_interval`: every batch is predicted by the current model BEFORE the loop may "
+                  "adapt on it, so each test row is scored once and test labels are never used for training. "
+                  "Same row order for every arm of a seed. `seconds` = whole run.", ""]
+        lines += [x.replace("## 1. Test set, end of stream (static streams)", "## 9a. Test set (deployment)")
+                  for x in sec]
+        lines += [x.replace("## 4. Paired comparisons over seeds (§7.4)", "## 9b. Paired comparisons (deployment)")
+                  .replace("## 5. Success criteria (§9)", "## 9c. Success criteria (§9, deployment)")
+                  for x in paired_tables(Gd) + criteria_table(Gd)]
+        rows = []
+        for (arm, ds, tag, shift), runs in sorted(Gd.items()):
+            h1 = [r["final"]["deploy_halves"]["first_half"] for r in runs]
+            h2 = [r["final"]["deploy_halves"]["second_half"] for r in runs]
+            rows.append([arm, ds, str(len(runs))] + [ms([h[k] for h in hh]) for hh in (h1, h2) for k in ("f1", "fpr", "rec")])
+        lines += ["", "## 9d. First vs second half of the deployment traffic", ""] + table(
+            ["arm", "dataset", "n", "F1 1st half", "FPR 1st half", "recall 1st half",
+             "F1 2nd half", "FPR 2nd half", "recall 2nd half"], rows)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")

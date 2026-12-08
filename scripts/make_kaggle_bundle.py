@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "kaggle" / "ueft_ids_code.zip"
-SKIP_PREFIX = ("results/local_cpu/", "results/plots/", "kaggle/", "ckpt/", ".claude/")
+SKIP_PREFIX = ("results/local_cpu/", "results/plots/", "kaggle/", "ckpt/", ".claude/", "kaggle_results/", "docs/")
 
 
 def files() -> list[str]:

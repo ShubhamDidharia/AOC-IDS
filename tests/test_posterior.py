@@ -153,3 +153,19 @@ def test_probe_threshold_on_separate_rows():
     fits, _ = fit_probe(v, y, target_fpr=0.02, thr=(vt, y[:1000]))
     z = (branch_logit(None, vt["en"], fits["en"]) + branch_logit(None, vt["de"], fits["de"])) / 2
     assert abs((z[y[:1000] == 0] > 0).mean() - 0.02) < 0.004 and abs(fits["en"]["x0_fpr"] - 0.02) < 0.004
+
+
+def test_hybrid_fusion_threshold_on_x0():
+    """--hybrid lgb: the fused threshold meets the X0-normal FPR budget on X0's out-of-fold tree scores."""
+    from ueft.head import TreeExpert, fuse_hybrid
+    rng = np.random.default_rng(0)
+    n = 4000
+    y0 = (rng.random(n) < 0.6).astype(int)
+    x0 = rng.normal(size=(n, 8)).astype(np.float32) + y0[:, None] * 0.8
+    tree = TreeExpert(torch.from_numpy(x0), torch.from_numpy(y0), seed=1)
+    assert tree.oof.shape == (n,) and np.isfinite(tree.oof).all()
+    z0p = x0[:, 0] * 2.0 - 1.0                                   # a stand-in probe log-odds
+    out = fuse_hybrid({"z": z0p}, z0p, tree.oof, y0, tree.oof, target_fpr=0.05)
+    fpr = float(out["pred"].numpy()[y0 == 0].mean())
+    assert abs(fpr - 0.05) < 0.01 and np.array_equal(out["z_probe"], z0p)
+    assert np.allclose(out["p_attack"], 1 / (1 + np.exp(-out["z"])))

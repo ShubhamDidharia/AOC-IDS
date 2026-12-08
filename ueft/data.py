@@ -44,8 +44,13 @@ def _split_xy(df: pd.DataFrame, dataset: str):
     return X_, y_
 
 
-def load_dataset(dataset: str, scaler: str = "per_split", root: Path = ROOT) -> Dataset:
+def load_dataset(dataset: str, scaler: str = "per_split", root: Path = ROOT, input_tf: str = "none") -> Dataset:
     """Load train/test CSVs.
+
+    input_tf='log1p' (DEVIATION, run 6): log(1 + x) on every raw feature BEFORE the MinMaxScaler. UNSW features are
+    raw, heavy-tailed counts (e.g. sbytes: median 430, max 1.3e7), so MinMax alone squeezes almost every flow to ~0
+    on them. All features are >= 0; one-hot columns map to {0, ln 2} and MinMax turns them back into {0, 1}.
+    The scaler protocol (per_split / train_fit) is applied unchanged after the transform.
 
     scaler='per_split' reproduces the original quirk (a MinMaxScaler fit on each file, SPEC §2 G7).
     scaler='train_fit' fits on the train file and applies it to the test file (side note only).
@@ -56,6 +61,13 @@ def load_dataset(dataset: str, scaler: str = "per_split", root: Path = ROOT) -> 
 
     Xtr, ytr = _split_xy(train_df, dataset)
     Xte, yte = _split_xy(test_df, dataset)
+    if input_tf == "log1p":
+        if (Xtr.to_numpy() < 0).any() or (Xte.to_numpy() < 0).any():
+            raise ValueError("--input_tf log1p needs non-negative features")
+        Xtr = pd.DataFrame(np.log1p(Xtr.to_numpy(np.float32)), columns=Xtr.columns, copy=False)   # float32: memory
+        Xte = pd.DataFrame(np.log1p(Xte.to_numpy(np.float32)), columns=Xte.columns, copy=False)
+    elif input_tf != "none":
+        raise ValueError(f"unknown input_tf {input_tf}")
     if scaler == "per_split":
         xtr = MinMaxScaler().fit(Xtr).transform(Xtr)
         xte = MinMaxScaler().fit(Xte).transform(Xte)

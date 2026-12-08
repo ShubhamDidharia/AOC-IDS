@@ -270,3 +270,48 @@ def posterior_head(protos, model, x_train, y_train, x_test, fix_pi: float | None
                    tied: bool = False) -> dict:
     """C1 decision head = fit on the training pool, then apply to x_test."""
     return apply_posterior(protos, fit_posterior(protos, model, x_train, y_train, fix_pi, tied), model, x_test)
+
+
+class TreeExpert:
+    """--hybrid lgb (DEVIATION, run 6): a LightGBM classifier on the input features, fit ONCE on X0 (true labels),
+    fused with the probe's log-odds (product of experts). The inputs do not change during the stream, so one fit is
+    enough. X0's own tree scores are out-of-fold (5-fold), so the X0 FPR budget and the temperature are not set on
+    overfit scores. Own seeds; the global RNG is untouched."""
+
+    PARAMS = dict(n_estimators=300, learning_rate=0.05, num_leaves=31, min_child_samples=20, subsample=0.8,
+                  subsample_freq=1, colsample_bytree=0.8, deterministic=True, force_row_wise=True, verbose=-1,
+                  n_jobs=2)
+
+    def __init__(self, x0, y0, seed: int):
+        import lightgbm as lgb
+        from sklearn.model_selection import StratifiedKFold
+        x0 = np.asarray(x0.detach().cpu().numpy() if torch.is_tensor(x0) else x0, dtype=np.float32)
+        y0 = np.asarray(y0.detach().cpu().numpy() if torch.is_tensor(y0) else y0).astype(int).ravel()
+        self.oof = np.zeros(len(y0))
+        for k, (tr, va) in enumerate(StratifiedKFold(5, shuffle=True, random_state=seed).split(x0, y0)):
+            m = lgb.LGBMClassifier(random_state=seed + k, **self.PARAMS).fit(x0[tr], y0[tr])
+            self.oof[va] = m.predict(x0[va], raw_score=True)
+        self.model = lgb.LGBMClassifier(random_state=seed, **self.PARAMS).fit(x0, y0)
+
+    def score(self, x) -> np.ndarray:
+        x = np.asarray(x.detach().cpu().numpy() if torch.is_tensor(x) else x, dtype=np.float32)
+        return np.clip(self.model.predict(x, raw_score=True), -30, 30)
+
+
+def fuse_hybrid(out: dict, z0_probe: np.ndarray, t0: np.ndarray, y0, t_x: np.ndarray, target_fpr: float) -> dict:
+    """Product of experts: r = (z_probe / sd_probe + t / sd_tree) / 2 (each log-odds standardised on X0), then the
+    same X0-normal FPR budget as the probe sets the threshold: z = r - quantile(r_X0normal, 1 - target_fpr).
+    Replaces z / s_G / p_attack / pred in `out`; branch logits (Δ_ED, conflict) stay the probe's."""
+    y0 = np.asarray(y0.detach().cpu().numpy() if torch.is_tensor(y0) else y0).astype(int).ravel()
+    sp, st_ = max(float(np.std(z0_probe)), 1e-6), max(float(np.std(t0)), 1e-6)
+    r0 = (z0_probe / sp + t0 / st_) / 2.0
+    off = float(np.quantile(r0[y0 == 0], 1.0 - target_fpr)) if target_fpr and (y0 == 0).any() else 0.0
+    z = (out["z"] / sp + t_x / st_) / 2.0 - off
+    out = dict(out)
+    out["z_probe"] = out["z"]
+    out["z"] = z
+    out["s_G"] = z
+    out["p_attack"] = 1.0 / (1.0 + np.exp(-np.clip(z, -500, 500)))
+    out["pred"] = torch.from_numpy((z > 0).astype("int32"))
+    out["hybrid"] = {"sd_probe": sp, "sd_tree": st_, "offset": off}
+    return out
